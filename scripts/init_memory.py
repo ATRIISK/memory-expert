@@ -10,12 +10,15 @@ init_memory.py — 为任意项目初始化三层记忆体系骨架
     python init_memory.py --l2 <L2记忆目录> [--name <项目名>]
     # 轻量档升级为三层（只补缺的层与配置，不动已有条目）
     python init_memory.py --l2 <L2目录> --l1 <L1> --l3 <L3> --upgrade
+    # 可移植配置（推荐跨工具/跨机器用）：路径写成相对 memory-kit/ 的相对路径
+    python init_memory.py --l2 <L2> --l1 <L1> --l3 <L3> --upgrade --rel
 
 动作:
     1. 创建目录（L2 含 archive/；L1/L3 按档位）
     2. L2 生成 MEMORY.md 索引模板 + SCHEMA.md（已存在则跳过，不覆盖）
     3. 生成 <L2 同级>/memory-kit/：memcheck.py + memory_paths.json（--upgrade 时合并更新 json，不覆盖已有 keys）
-    4. L3 生成 MEMORY.md 指针模板（有 L3 时）
+       + HARNESS-POINTERS.md（换工具接手时可直接复制的指针片段）
+    4. L3 生成 MEMORY.md 指针模板（有 L3 时；路径相对本文件，换机器不用改）
 """
 import argparse
 import json
@@ -26,6 +29,7 @@ import sys
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TEMPLATE_SCHEMS = os.path.join(SKILL_DIR, "references", "schema.md")
 MEMCHECK_SRC = os.path.join(SKILL_DIR, "scripts", "memcheck.py")
+MEMFIND_SRC = os.path.join(SKILL_DIR, "scripts", "memfind.py")
 
 INDEX_TEMPLATE = """# {name} 项目记忆索引
 
@@ -78,18 +82,114 @@ updated: {today}
 
 L3_TEMPLATE = """# {name}（{tool_label}侧索引）
 
-> 本文件**只留索引指针**，记忆主体在共享 L2：`{l2}/MEMORY.md`（开工先读它，勿在此复制条目内容）。
+> 本文件**只留索引指针**，记忆主体在共享 L2：`{l2_rel}/MEMORY.md`（开工先读它，勿在此复制条目内容）。
+> 路径相对本文件，换机器/换检出目录不必改动；本机绝对路径见 `{kit_rel}memory_paths.json`。
 > 环境/命令等执行必备 → 写成 L2 的 env 条目，此处只留指针。
 
 ## 指针
 
-- 共享记忆索引: {l2}/MEMORY.md
-- 校验工具: 用 L2 同级 memory-kit/memcheck.py，ERROR=0 才算落盘完成
+- 共享记忆索引: `{l2_rel}/MEMORY.md`
+- 校验工具: `{kit_rel}memcheck.py`（ERROR=0 才算落盘完成；接手或换工具后加 `--strict` 验收）
+
+## 硬约束
+
+- 本文件**上限 2000 字**。超了就是在往这里堆条目内容——那是第二真相，所有结论只能进 L2。
 
 ## 本侧日志
 
-- `memory/YYYY-MM-DD.md`：append-only 执行日志，只记当轮过程与踩坑，不进索引。
+{log_hint}
 """
+
+HOOKS_TEMPLATE = """# 可选：把校验挂到钩子上（默认不启用）
+
+> 这套记忆的默认模式是「每轮手动落盘 + 手动跑校验」，短板就在"手动"——模型容易忘。
+> 若你的工具支持钩子，可以把 `memcheck.py --quiet` 挂上去，让它自己提醒。
+> 钩子只跑本目录的校验脚本（纯 stdlib、秒级、只读），不引入服务、不联网、不上传。
+
+## 原则
+
+- 触发点选「每轮结束」或「会话开始」；不要选「每次工具调用」（太频繁，纯噪音）
+- 只跑 `memcheck.py --quiet`：单行输出，ERROR>0 时退出码 1
+- **不让钩子写记忆**——写什么必须由人或模型判断，自动写只会灌噪音
+
+## Claude Code
+
+在项目 `.claude/settings.json` 里加（字段结构随版本变化，配完先手动跑一次确认生效）：
+
+```json
+{
+  "hooks": {
+    "Stop": [{
+      "hooks": [{ "type": "command", "command": "python \\"<memory-kit 绝对路径>/memcheck.py\\" --quiet" }]
+    }]
+  }
+}
+```
+
+钩子的工作目录不固定，路径**必须写绝对路径**（换机器后需改这一处；`memory_paths.json` 里的相对路径不受影响）。
+
+`Stop` 在每轮回答结束时触发；退出码非 0 会把输出反馈给模型，形成"没修完不结束"的闭环。
+
+## 其他工具
+
+Cursor / Trae / Qoder / Windsurf 的钩子或规则机制各不相同，原则一致：选轮末或会话起、
+只跑校验、不让它写文件。没有钩子机制时退化为在规则文件里写一句
+「每轮结束前跑 `memcheck.py --quiet`」。
+
+## 维护提示
+
+钩子挂上后 `MEMORY-REPORT.md` 不会每次刷新（`--quiet` 不写报告）。
+需要完整报告时手动跑一次不带 `--quiet` 的。
+"""
+
+HARNESS_TEMPLATE = """# 跨工具接入指针（{name}）
+
+> 换任何新工具接手本项目时，把下面那段贴进该工具的**项目规则文件**即可，不需要重建记忆。
+> 常见落点（以各工具当前版本为准）：Claude Code `CLAUDE.md`、Codex `AGENTS.md`、
+> Cursor `.cursor/rules/`、Trae `.trae/rules/`、Windsurf `.windsurfrules`。
+> 若该文件是他人手工维护的规范文件，只追加不改写，或改为开工时口头交代。
+
+## 复制这段
+
+```
+本项目长期记忆在共享 L2：`{l2_note}/MEMORY.md`（相对 memory-kit/）。
+开工先读这个索引，按摘要挑命中条目再读正文，不要整目录全读。
+新增结论：先写 L2 条目 + 更新索引，再跑 `python memory-kit/memcheck.py --quiet`，ERROR=0 才算完成。
+不要在本工具的规则文件里复制条目内容——只留指针，否则会产生第二真相。
+```
+
+## 接手前必做
+
+1. 跑 `python memory-kit/memcheck.py --strict`，WARN 未清零先查清（尤其「资产完整性」的条目丢失项）。
+2. 读 `MEMORY-REPORT.md` 的「路径解析」段，确认 L1/L2/L3 指向的是你以为的那几个目录。
+3. 若目录整体搬过位置，用 `--base <新项目根>` 或环境变量 `MEMORY_BASE` 覆盖，不必改 json。
+"""
+
+
+def resolve_path(p, base):
+    """与 memcheck.py 同规则：支持 ~ 展开 / ${ENV} 变量 / 相对 base。"""
+    if not p:
+        return p
+    p = os.path.expandvars(os.path.expanduser(str(p)))
+    return os.path.normpath(p if os.path.isabs(p) else os.path.join(base, p))
+
+
+def safe_rel(target, base):
+    """相对路径，正斜杠。Windows 跨盘符时 relpath 会抛 ValueError，降级为绝对路径。"""
+    try:
+        return os.path.relpath(target, base).replace("\\", "/")
+    except ValueError:
+        return os.path.abspath(target).replace("\\", "/")
+
+
+def to_cfg_path(target, kit, use_rel):
+    """配置里的路径形态：--rel 写相对 kit 目录的相对路径（正斜杠，跨平台可读）。"""
+    if not use_rel:
+        return os.path.abspath(target)
+    rel = safe_rel(target, kit)
+    if os.path.isabs(rel):
+        print(f"  [提示] {target} 与 memory-kit 不同盘符，无法相对化，沿用绝对路径")
+    return rel
 
 
 def write_if_missing(path, content):
@@ -112,6 +212,9 @@ def main():
     ap.add_argument("--name", default="项目", help="项目名（用于模板标题）")
     ap.add_argument("--upgrade", action="store_true",
                     help="升级已有轻量档为三层：只补缺的层与配置，不覆盖不搬移已有条目")
+    ap.add_argument("--rel", action="store_true",
+                    help="memory_paths.json 里写相对 memory-kit/ 的相对路径并记 base='.'；"
+                         "换机器/换检出目录不用改配置，也可把已有绝对路径一次性迁移过来")
     args = ap.parse_args()
 
     import datetime
@@ -149,29 +252,56 @@ def main():
     else:
         kit = os.path.join(l2, "memory-kit")
     os.makedirs(kit, exist_ok=True)
-    if os.path.exists(MEMCHECK_SRC):
-        dst = os.path.join(kit, "memcheck.py")
-        shutil.copy(MEMCHECK_SRC, dst)
-        print(f"  [更新] {dst}")
+    for src in (MEMCHECK_SRC, MEMFIND_SRC):
+        if os.path.exists(src):
+            dst = os.path.join(kit, os.path.basename(src))
+            shutil.copy(src, dst)
+            print(f"  [更新] {dst}")
     paths_file = os.path.join(kit, "memory_paths.json")
     cfg = {}
     if os.path.exists(paths_file):
         with open(paths_file, encoding="utf-8") as f:
             cfg = json.load(f)
     cfg.setdefault("name", args.name)
-    if l1:
-        lst = cfg.setdefault("l1", [])
-        if l1 not in lst:
-            lst.append(l1)
-    cfg["l2"] = l2
-    if l3_list:
-        cfg_l3 = cfg.setdefault("l3", [])
-        if not isinstance(cfg_l3, list):
-            cfg_l3 = [cfg_l3]
-        for d in l3_list:
-            if d not in cfg_l3:
-                cfg_l3.append(d)
-        cfg["l3"] = cfg_l3
+
+    def norm_list(vals):
+        """把已有配置里的路径（绝对或相对）统一解析成绝对并去重，避免同一目录登记两次。"""
+        if isinstance(vals, str):
+            vals = [vals]
+        if not isinstance(vals, list):
+            vals = []
+        out, seen = [], set()
+        for v in vals:
+            a = resolve_path(v, kit)
+            if a and a not in seen:
+                seen.add(a)
+                out.append(a)
+        return out
+
+    l1_all = norm_list(cfg.get("l1", []))
+    if l1 and l1 not in l1_all:
+        l1_all.append(l1)
+    l3_all = norm_list(cfg.get("l3", []))
+    for d in l3_list:
+        if d not in l3_all:
+            l3_all.append(d)
+
+    if args.rel:
+        # 迁移/新建都用同一套：全部改写成相对 kit 的相对路径，锚点记为 kit 目录
+        cfg["base"] = "."
+        cfg["l2"] = to_cfg_path(l2, kit, True)
+        if l1_all:
+            cfg["l1"] = [to_cfg_path(d, kit, True) for d in l1_all]
+        if l3_all:
+            cfg["l3"] = [to_cfg_path(d, kit, True) for d in l3_all]
+        print("  [路径] 已尽量改写为相对 memory-kit/ 的相对路径（base=\".\"；跨盘项保留绝对路径），换机器不必改配置")
+    else:
+        cfg.pop("base", None)
+        cfg["l2"] = l2
+        if l1_all:
+            cfg["l1"] = l1_all
+        if l3_all:
+            cfg["l3"] = l3_all
     with open(paths_file, "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
     print(f"  [创建/更新] {paths_file}")
@@ -186,7 +316,22 @@ def main():
 
     for d in l3_list:
         write_if_missing(os.path.join(d, "MEMORY.md"),
-                         L3_TEMPLATE.format(name=args.name, l2=l2, tool_label=l3_label(d)))
+                         L3_TEMPLATE.format(
+                             name=args.name,
+                             tool_label=l3_label(d),
+                             l2_rel=safe_rel(l2, d),
+                             kit_rel=safe_rel(kit, d).rstrip("/") + "/",
+                             log_hint="- 本侧目录下 `YYYY-MM-DD.md`：append-only 执行日志，"
+                                      "只记当轮过程与踩坑，不进索引。"))
+
+    # 换工具接手用的指针片段：只写 kit 内，不碰项目里任何规范文件（如 AGENTS.md）
+    write_if_missing(os.path.join(kit, "HARNESS-POINTERS.md"),
+                     HARNESS_TEMPLATE.format(
+                         name=args.name,
+                         l2_note=safe_rel(l2, kit)))
+
+    # 可选钩子配置片段（默认不启用，只提供现成写法）
+    write_if_missing(os.path.join(kit, "HOOKS.md"), HOOKS_TEMPLATE)
 
     print("\n完成。落点：")
     if l1:
@@ -195,6 +340,9 @@ def main():
     for d in l3_list:
         print(f"  L3 派生层: {d}")
     print(f"  校验工具:  {os.path.join(kit, 'memcheck.py')}（读同目录 memory_paths.json 取路径）")
+    print(f"  接入片段:  {os.path.join(kit, 'HARNESS-POINTERS.md')}（换工具接手时复制其中的指针）")
+    if not args.rel:
+        print("  提示: 加 --rel 可把配置改成相对路径，换机器/换检出目录后不用改 json")
     if lite:
         print("  （轻量档提示：条目变多或出现权威文档源后，可 --upgrade --l1/--l3 补建，不动已有条目）")
     return 0

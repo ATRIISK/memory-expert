@@ -8,22 +8,31 @@ memcheck.py — 三层记忆体系一致性校验（只读）
     python memcheck.py --paths X.json   # 指定路径配置
     python memcheck.py --report X.md    # 指定报告输出路径
     python memcheck.py --quiet          # 只输出一行统计，不写报告文件（适合每轮末尾快速门禁）
+    python memcheck.py --strict         # WARN 也算失败（切换工具/换机器后的验收模式）
+    python memcheck.py --no-manifest    # 只比对旧基线，不回写基线
 
-只读保证: 本脚本不写入任何记忆或文档文件，仅读取 + 生成独立报告。
-退出码: ERROR>0 返回 1，否则 0。ERROR=0 才算落盘完成。
+只读保证: 本脚本不写入任何记忆或文档文件。除报告外只写 memory-kit/memory_manifest.json
+          ——那是资产基线（路径/字数/摘要哈希），用于捕捉"条目静默消失或被截断"，不含条目正文。
+退出码: ERROR>0 返回 1；--strict 时 WARN>0 也返回 1。ERROR=0 才算落盘完成。
 性能: 纯 stdlib 单进程文件扫描；每个文件只读一次并缓存（<1 万条目秒级）。
 支持形态: 三层（L1/L2/L3）或轻量档（仅 L2）——路径配置缺 l1/l3 即跳过对应检查。
+可移植性: 配置里的路径支持相对 base、~ 展开、${ENV} 变量；MEMORY_BASE 环境变量可覆盖锚点，
+          保证同一份配置在换机器、换工具、换检出目录后仍指向同一套记忆。
 """
 import json
 import os
 import re
 import sys
 import datetime
+import hashlib
 from collections import defaultdict
 
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
 PATHS_FILE = os.path.join(KIT_DIR, "memory_paths.json")
+MANIFEST_FILE = os.path.join(KIT_DIR, "memory_manifest.json")
 
+SHRINK_RATIO = 0.5         # 字数跌去一半以上视为疑似截断/覆盖
+MANIFEST_MIN_SIZE = 200    # 小于此字数的文件不做缩水判定（模板片段天然短）
 LONG_LIMIT = 8000          # L2 单条目上限
 L3_LIMIT = 2000            # L3 指针文件上限
 STALE_DAYS = 30            # 过期复核天数
@@ -48,6 +57,17 @@ def read(p):
         with open(p, encoding="utf-8", errors="replace") as f:
             _CACHE[p] = f.read()
     return _CACHE[p]
+
+def resolve_path(p, base):
+    """可移植路径解析：绝对路径原样保留（兼容旧配置），相对路径以 base 为锚点。
+    顺序：~ 展开 → ${ENV}/$ENV 变量展开 → 相对 base 拼接。
+    这样同一份 memory_paths.json 在换机器、换工具、换检出目录后仍指向同一套记忆。"""
+    if not p:
+        return p
+    p = os.path.expandvars(os.path.expanduser(str(p)))
+    if os.path.isabs(p):
+        return os.path.normpath(p)
+    return os.path.normpath(os.path.join(base, p))
 
 def parse_fm(text):
     """解析 frontmatter：顶层键 + 缩进子键（metadata 等嵌套块）分开，只取顶层。
@@ -391,8 +411,98 @@ def check_owners(files):
         if "owner" in fm and not o:
             add("WARN", "写权分区", f"{base}: owner 字段为空（要么删掉要么填负责人）")
 
+# ---------- 8.5 落盘落后（"写完文档忘了落记忆"的唯一可检测形态） ----------
+def check_l1_lag():
+    """L1 文档比最新记忆条目还新 → 很可能写完文档没同步记忆。
+    纯靠自觉落盘时最常见的遗漏，除这项检查没有别的机器手段能发现。
+    注意: L1 若刚被 git checkout，mtime 会集体变新而误报——故阈值默认 3 天并只报 WARN；
+          在 memory_paths.json 里设 "l1_lag_days": 0 可关闭。"""
+    lag_days = P.get("l1_lag_days", 3)
+    if not P["l1"] or lag_days <= 0:
+        return
+    mem_dates = []
+    for p in collect_md(P["l2"]):
+        base = os.path.basename(p)
+        if base in ("MEMORY.md", "SCHEMA.md") or is_daily_log(base):
+            continue
+        if os.path.basename(os.path.dirname(p)) == "archive":
+            continue
+        fm, _ = parse_fm(read(p))
+        m = re.search(r"(\d{4})-(\d{2})-(\d{2})", fm.get("updated", ""))
+        if m:
+            mem_dates.append(datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3))))
+    if not mem_dates:
+        return
+    newest_mem = max(mem_dates)
+    l1_newest, l1_file = None, ""
+    for d in P["l1"]:
+        for p in collect_md(d, recursive=True):
+            if is_daily_log(os.path.basename(p)):
+                continue
+            try:
+                mt = datetime.date.fromtimestamp(os.path.getmtime(p))
+            except OSError:
+                continue
+            if l1_newest is None or mt > l1_newest:
+                l1_newest, l1_file = mt, p
+    if l1_newest and (l1_newest - newest_mem).days > lag_days:
+        add("WARN", "落盘落后",
+            f"L1 的 {os.path.basename(l1_file)}（{l1_newest}）比最新记忆条目（{newest_mem}）"
+            f"新 {(l1_newest - newest_mem).days} 天——确认是否写完文档忘了落记忆")
+
+# ---------- 9. 资产完整性（跨工具/换机器的"静默丢失"探测） ----------
+def check_integrity(all_files, write_baseline=True):
+    """与上一次运行留下的基线比对，捕捉三类静默丢失：
+      ① 上次存在本次消失（条目被删/被别的工具重写目录）→ ERROR
+      ② 字数跌超一半（被截断/覆盖成空壳）→ WARN
+      ③ 索引行数减少（索引被旧版覆盖）→ WARN
+    基线只存"相对标签 + 字数 + 摘要哈希"，不含正文，故可安全提交进仓库。"""
+    cur = {}
+    for p in all_files:
+        ap = os.path.abspath(p)
+        t = read(ap)
+        cur[rel(ap)] = {"size": len(t),
+                        "sha": hashlib.sha256(t.encode("utf-8")).hexdigest()[:16]}
+    old = {}
+    if os.path.exists(MANIFEST_FILE):
+        try:
+            data = json.loads(read(MANIFEST_FILE))
+            if isinstance(data.get("files"), dict):
+                old = data["files"]
+            elif isinstance(data, dict):
+                old = {k: v for k, v in data.items() if isinstance(v, dict) and "size" in v}
+        except Exception as e:
+            add("WARN", "资产完整性", f"memory_manifest.json 解析失败（{e}），本轮按首次运行处理并重建基线")
+            old = {}
+    if old:
+        for k in sorted(set(old) - set(cur)):
+            size = old[k].get("size", 0)
+            if k.startswith("L2/") and not is_daily_log(os.path.basename(k)) \
+                    and size >= MANIFEST_MIN_SIZE:
+                add("ERROR", "资产完整性",
+                    f"{k} 上次存在（{size} 字）本次消失——条目丢失；确认不是已归档，否则从 git 恢复后再落盘")
+            else:
+                add("WARN", "资产完整性", f"{k} 上次存在本次消失")
+        for k in sorted(set(old) & set(cur)):
+            o, n = old[k].get("size", 0), cur[k]["size"]
+            if o >= MANIFEST_MIN_SIZE and n < o * SHRINK_RATIO:
+                add("WARN", "资产完整性",
+                    f"{k} 字数 {o} → {n}（跌 {(1 - n / o):.0%}，疑似被截断或被旧版覆盖）")
+        added = [k for k in set(cur) - set(old) if not is_daily_log(os.path.basename(k))]
+        if added:
+            add("INFO", "资产完整性", f"新增 {len(added)} 个文件：" + "、".join(sorted(added)[:5])
+                                     + ("…" if len(added) > 5 else ""))
+    else:
+        add("INFO", "资产完整性", f"首次建立资产基线（{len(cur)} 个文件）；此后每轮比对，捕捉条目消失/截断")
+    if write_baseline:
+        payload = {"generated": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+                   "base": P.get("base", KIT_DIR), "files": cur}
+        with open(MANIFEST_FILE, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2, sort_keys=True)
+    return cur
+
 # ---------- 报告 ----------
-def build_report(size_rows, links, num_table):
+def build_report(size_rows, links, num_table, archives=None):
     now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
     L = []
     L.append("# 记忆体系一致性报告（memcheck）")
@@ -415,6 +525,15 @@ def build_report(size_rows, links, num_table):
         scan_parts.append(f"L1 文档 {sum(len(collect_md(d)) for d in P['l1'])} 个")
     L.append("- 扫描：" + "、".join(scan_parts))
     L.append(f"- 索引条目：{len(links)} 条")
+    L.append("")
+    L.append("### 路径解析（跨机器/跨工具排查先看这里）")
+    L.append("")
+    L.append(f"- 路径基准：`{P.get('base', KIT_DIR)}`（配置中的相对路径以它为锚点；可用 `MEMORY_BASE` 环境变量覆盖）")
+    L.append(f"- L2 → `{P['l2']}`" + ("" if os.path.isdir(P["l2"]) else "　**目录不存在**"))
+    for d in P["l3"]:
+        L.append(f"- L3[{l3_label(d)}] → `{d}`" + ("" if os.path.isdir(d) else "　**目录不存在**"))
+    for d in P["l1"]:
+        L.append(f"- L1 → `{d}`" + ("" if os.path.isdir(d) else "　**目录不存在**"))
     L.append("")
     L.append("## 1. 规模（按字数降序，前 8）")
     L.append("")
@@ -461,6 +580,25 @@ def build_report(size_rows, links, num_table):
     L.append("5. 复查过期项：补 revisit_when 或归档")
     L.append("6. 清理 candidate：复核后转 active 或撤销，候选不滞留超过 7 天")
     L.append("7. 合并重复主题：同一结论只在一处维护，别处留指针")
+    L.append("8. 资产完整性报「条目消失」：先查 git（L2 应入库），确认非归档后恢复，勿凭记忆重写")
+    L.append("9. 换工具/换机器接手后，先跑一次 `--strict` 验收；WARN 未清零不放行")
+    L.append("")
+    L.append("## 7. 归档清单（不进索引，供跨工具追溯）")
+    L.append("")
+    if archives:
+        L.append("| 归档文件 | 状态 | 最后更新 | 摘要 |")
+        L.append("|---|---|---|---|")
+        for p in archives:
+            fm, _ = parse_fm(read(p))
+            desc = (fm.get("description") or "").replace("|", "/")
+            if len(desc) > 36:
+                desc = desc[:36] + "…"
+            L.append(f"| archive/{os.path.basename(p)} | {fm.get('status', '-')} "
+                     f"| {fm.get('updated', '-')} | {desc or '-'} |")
+        L.append("")
+        L.append("> 归档默认不注入上下文；此处列全量，防止换工具后「曾经有过什么结论」彻底失联。")
+    else:
+        L.append("（archive/ 为空）")
     return "\n".join(L) + "\n"
 
 
@@ -473,30 +611,52 @@ def load_paths():
         print("错误：未找到 memory_paths.json（首次使用请先跑 init_memory.py，或用 --paths 指定）")
         sys.exit(2)
     cfg = json.loads(read(pf))
+    if not cfg.get("l2"):
+        print("错误：memory_paths.json 缺少 l2 键（L2 记忆层目录）")
+        sys.exit(2)
+
+    # 基准目录优先级：--base 参数 > MEMORY_BASE 环境变量 > 配置 base（相对 kit 目录）> kit 目录
+    if "--base" in sys.argv:
+        raw = sys.argv[sys.argv.index("--base") + 1]
+        base = os.path.abspath(os.path.expanduser(os.path.expandvars(raw)))
+    elif os.environ.get("MEMORY_BASE"):
+        base = os.path.abspath(os.path.expanduser(os.environ["MEMORY_BASE"]))
+    elif cfg.get("base"):
+        base = resolve_path(cfg["base"], KIT_DIR)
+    else:
+        base = KIT_DIR
+
     l3_raw = cfg.get("l3")
     # l3 兼容两种写法：单字符串（旧配置）或列表（跨应用多工具，每工具一个 L3）
     if isinstance(l3_raw, str):
-        l3_list = [os.path.abspath(l3_raw)]
-    elif isinstance(l3_raw, list):
-        l3_list = [os.path.abspath(d) for d in l3_raw]
-    else:
-        l3_list = []
+        l3_raw = [l3_raw]
+    elif not isinstance(l3_raw, list):
+        l3_raw = []
     return {
         "name": cfg.get("name", "项目"),
         # 轻量档：l1/l3 可缺省，缺哪个跳过哪层检查
-        "l1": [os.path.abspath(d) for d in cfg.get("l1", [])] if cfg.get("l1") else [],
-        "l2": os.path.abspath(cfg["l2"]),
-        "l3": l3_list,
+        "l1": [resolve_path(d, base) for d in cfg.get("l1", [])] if cfg.get("l1") else [],
+        "l2": resolve_path(cfg["l2"], base),
+        "l3": [resolve_path(d, base) for d in l3_raw],
         "num_patterns": cfg.get("num_patterns", []),
+        "l1_lag_days": cfg.get("l1_lag_days", 3),
+        "base": base,
     }
 
 
 def main():
     global P, BASES
+    if "--help" in sys.argv or "-h" in sys.argv:
+        print(__doc__)
+        return 0
     P = load_paths()
     archive_dir = os.path.join(P["l2"], "archive")
     BASES = [("L2", P["l2"])] + [(f"L3:{l3_label(d)}", d) for d in P["l3"]] \
         + [("L1", d) for d in P["l1"]]
+    if not os.path.isdir(P["l2"]):
+        add("ERROR", "路径", f"L2 目录不存在：{P['l2']}"
+                             f"（换机器/换工具后路径失效？--base 与 MEMORY_BASE 传的是 memory-kit 目录本身，"
+                             f"不是项目根；若配置里是旧的绝对路径，用 init_memory.py --upgrade --rel 迁移一次）")
 
     l2_files = collect_md(P["l2"])
     archives = collect_md(archive_dir)
@@ -516,21 +676,27 @@ def main():
     check_staleness(l2_files)
     check_duplicates(l2_files + l3_files)
     check_owners(l2_files)
+    check_l1_lag()
     check_secrets(all_files)
     if P["l3"]:
         check_pointer()
+    check_integrity(all_files, write_baseline="--no-manifest" not in sys.argv)
 
     quiet = "--quiet" in sys.argv
+    strict = "--strict" in sys.argv
     out = os.path.join(KIT_DIR, "MEMORY-REPORT.md")
     if "--report" in sys.argv:
         out = sys.argv[sys.argv.index("--report") + 1]
     if not quiet:
         with open(out, "w", encoding="utf-8") as f:
-            f.write(build_report(size_rows, links, num_table))
+            f.write(build_report(size_rows, links, num_table, archives))
     summary = "ERROR=%d WARN=%d INFO=%d" % (
         len(findings["ERROR"]), len(findings["WARN"]), len(findings["INFO"]))
+    if strict:
+        summary += " [strict]"
     print(summary if quiet else summary + f" -> {out}")
-    return 1 if findings["ERROR"] else 0
+    failed = bool(findings["ERROR"]) or (strict and bool(findings["WARN"]))
+    return 1 if failed else 0
 
 if __name__ == "__main__":
     sys.exit(main())
