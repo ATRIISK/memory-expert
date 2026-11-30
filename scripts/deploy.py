@@ -40,7 +40,7 @@ DEFAULT_TARGETS = [
     os.path.join(HOME, ".agents", "skills", "memory-expert"),
     os.path.join(HOME, ".codex", "skills", "memory-expert"),
 ]
-SCRIPTS = ["init_memory.py", "memcheck.py", "memfind.py", "selftest.py"]
+SCRIPTS = ["init_memory.py", "memcheck.py", "memfind.py", "selftest.py", "deploy.py"]
 
 
 def sha(path):
@@ -51,6 +51,9 @@ def sha(path):
 def syncable():
     """需要分发的文件相对路径列表。"""
     out = ["SKILL.md"]
+    for n in ("README.md", "LICENSE"):
+        if os.path.exists(os.path.join(SKILL_DIR, n)):
+            out.append(n)
     ref = os.path.join(SKILL_DIR, "references")
     if os.path.isdir(ref):
         out += [f"references/{n}" for n in sorted(os.listdir(ref))
