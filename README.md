@@ -16,7 +16,7 @@ Memory Expert attacks it with three things:
 
 1. **A fixed layer contract** — every fact has exactly one home.
 2. **A strict entry schema** — frontmatter fields, status enum, append-only ledgers.
-3. **A validator you cannot argue with** — `memcheck.py`, 8 check families, `ERROR=0` as the gate.
+3. **A validator you cannot argue with** — `memcheck.py`, 11 check families, `ERROR=0` as the gate.
 
 AI 记忆的腐化方式是固定的：同一个数字被记成三个值、结论被推翻但旧条目还是"有效"、索引指向已删除的文件、口令明文躺在 markdown 里。这些问题不是提示词能解决的，因为腐化发生在**文件层**。
 
@@ -102,8 +102,15 @@ When a new conclusion appears, write it **in the same round** — not "before de
 | 6 | Open TODO / blocked item without `revisit_when`, or untouched for 30 days | WARN |
 | 7 | **Plaintext secret** (password / token forms; placeholders excluded) | ERROR |
 | 8 | L3 missing its L2 pointer, or L3 exceeding 2000 chars | ERROR / WARN |
+| 9 | **Asset integrity** — an L2 entry present last run is gone, or shrank > 50% vs `memory_manifest.json` | ERROR / WARN |
+| 10 | Unreachable path — resolved L2 / L3 / L1 directory does not exist | ERROR |
+| 11 | **Write-back lag** — an L1 doc is newer than the newest entry's `updated` (default 3 days) | WARN |
 
 Number drift (check 5) is configurable: register your project's own numeric patterns in `memory_paths.json` → `num_patterns`, and the validator compares every occurrence across entries. Pure stdlib, single process, single read per file — tens of thousands of entries validate in seconds.
+
+**Asset integrity (check 9)** is the one that catches *silent* loss: it keeps a baseline of every file's char count and SHA in `memory-kit/memory_manifest.json`, so an entry deleted or truncated by some other tool shows up as ERROR instead of vanishing quietly. The baseline holds no entry text — safe to commit.
+
+**Portable paths**: `memory_paths.json` accepts relative paths anchored at `memory-kit/` (`init_memory.py --rel`), so the same config survives a machine change, a different checkout directory, or a different agent harness. Override the anchor with `--base <kit dir>` or `MEMORY_BASE` when needed. Run `memcheck.py --strict` after switching tools — WARN also fails there.
 
 ---
 
@@ -160,6 +167,28 @@ cp -r memory-expert ~/.agents/skills/
 
 The agent then loads `SKILL.md` on demand — when you ask it to plan a memory system, design an entry schema, or run a consistency check.
 
+**Skill copies do not auto-update.** Each harness keeps its own private copy, so after editing this repo, distribute explicitly:
+
+```bash
+python scripts/deploy.py            # dry-run: which installs are stale (sha compare)
+python scripts/deploy.py --apply    # write the stale files
+```
+
+It only touches `SKILL.md`, `references/*.md` and `scripts/*.py` — never a target's report or cache. Note this affects *tooling* only: memory *data* stays consistent as long as every harness points at the same L2.
+
+---
+## Retrieval / 检索
+
+Reading the whole index stops scaling once you pass a few dozen entries:
+
+```bash
+python memory-kit/memfind.py 部署 --limit 3     # ranked hits + snippet
+python memory-kit/memfind.py 超卖 --all         # include archive/
+python memory-kit/memfind.py --list             # index overview
+```
+
+Keyword-weighted (name ×5 / description ×3 / body ×1, normalised by entry length) — it narrows the candidate set, then you read the entry. No embeddings, no dependencies, no service.
+
 ---
 
 ## Reading discipline / 召回侧纪律
@@ -176,13 +205,17 @@ Memory is **an assertion about the past, not a fact about the present**:
 
 ```
 memory-expert/
-├── SKILL.md              # agent-facing instructions: tiers, invariants, the 4-step loop
+├── SKILL.md              # agent-facing: tiers, invariants, the 4-step loop
 ├── references/
-│   ├── schema.md         # entry schema, index format, status enum, check catalogue
-│   └── playbook.md       # collaboration write zones, archiving, size control
+│   ├── schema.md         # entry schema, index format, status enum, check catalogue, §8 portability
+│   ├── playbook.md       # collaboration write zones, archiving, size control
+│   └── handoff.md        # switching tools / machines, path triage, self-test
 └── scripts/
-    ├── init_memory.py    # scaffold L1/L2/L3 + memory-kit/ (validator + config), or --upgrade
-    └── memcheck.py       # validator source; init copies it into <L2>/memory-kit/
+    ├── init_memory.py    # scaffold L1/L2/L3 + memory-kit/; --rel for portable config, --upgrade to add tiers
+    ├── memcheck.py       # validator source; init copies it into <L2>/memory-kit/
+    ├── memfind.py        # keyword-weighted retrieval over L2 entries
+    ├── selftest.py       # 11 cases: baseline, loss detection, move, strict, search
+    └── deploy.py         # distribute to each harness's skills dir (dry-run by default)
 ```
 
 ---
