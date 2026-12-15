@@ -30,14 +30,15 @@ import time
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 INIT = os.path.join(SKILL, "scripts", "init_memory.py")
-CHECK = os.path.join(SKILL, "scripts", "memcheck.py")
 VERBOSE = "-v" in sys.argv
 
 results = []
 
 
 def run(args, cwd):
-    r = subprocess.run([sys.executable] + args, cwd=cwd, capture_output=True,
+    env = os.environ.copy()
+    env.pop("MEMORY_BASE", None)
+    r = subprocess.run([sys.executable, "-B", "-X", "utf8"] + args, cwd=cwd, env=env, capture_output=True,
                        text=True, encoding="utf-8", errors="replace")
     out = (r.stdout or "") + (r.stderr or "")
     if VERBOSE:

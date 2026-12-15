@@ -1,237 +1,155 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-memfind.py — L2 记忆的关键词加权检索（纯 stdlib，零依赖）
-
-用法:
-    python memfind.py 关键词 [关键词...]      # 多词按"或"命中，按相关度排序
-    python memfind.py "防超卖" --limit 3
-    python memfind.py JDK --all               # 连 archive/ 一起搜
-    python memfind.py 部署 --json             # 机器可读输出
-    python memfind.py --list                  # 只列索引概览（不检索）
-
-定位: 解决"条目一多、索引全读又太长"的取用问题。不替代向量检索——它是
-      「按词命中 + 位置加权」的粗排，命中后回到原文阅读，不做语义改写。
-权重: 文件名/name 命中 ×5，description 命中 ×3，正文命中 ×1，再按正文长度归一，
-      避免长条目靠篇幅占优。
-退出码: 有命中返回 0，无命中返回 1。
-"""
+"""Read the index first. Return only indexed, aligned active entries by default."""
+import argparse
 import json
-import os
+import math
+from pathlib import Path
 import re
 import sys
-import math
-
-KIT_DIR = os.path.dirname(os.path.abspath(__file__))
-PATHS_FILE = os.path.join(KIT_DIR, "memory_paths.json")
+from memcore import (LABELS, aligned, cli, entries, index_file, load_config, locate, marker, parse_fm, redact,
+                     parse_index_lines, values)
 
 
-def read(p):
-    with open(p, encoding="utf-8", errors="replace") as f:
-        return f.read()
+def positive(s):
+    n = int(s)
+    if n < 1:
+        raise argparse.ArgumentTypeError("请输入正整数")
+    return n
 
 
-def resolve_path(p, base):
-    if not p:
-        return p
-    p = os.path.expandvars(os.path.expanduser(str(p)))
-    return os.path.normpath(p if os.path.isabs(p) else os.path.join(base, p))
-
-
-def load_paths():
-    if "--paths" in sys.argv:
-        pf = sys.argv[sys.argv.index("--paths") + 1]
-    elif os.path.exists(PATHS_FILE):
-        pf = PATHS_FILE
-    else:
-        print("错误：未找到 memory_paths.json（先用 init_memory.py 初始化，或 --paths 指定）")
-        sys.exit(2)
-    cfg = json.loads(read(pf))
-    if not cfg.get("l2"):
-        print("错误：memory_paths.json 缺少 l2 键")
-        sys.exit(2)
-    if "--base" in sys.argv:
-        raw = sys.argv[sys.argv.index("--base") + 1]
-        base = os.path.abspath(os.path.expanduser(os.path.expandvars(raw)))
-    elif os.environ.get("MEMORY_BASE"):
-        base = os.path.abspath(os.path.expanduser(os.environ["MEMORY_BASE"]))
-    elif cfg.get("base"):
-        base = resolve_path(cfg["base"], KIT_DIR)
-    else:
-        base = KIT_DIR
-    return {"l2": resolve_path(cfg["l2"], base), "base": base}
-
-
-def parse_fm(text):
-    if not text.startswith("---"):
-        return {}, text
-    end = text.find("\n---", 3)
-    if end == -1:
-        return {}, text
-    fm = {}
-    for line in text[3:end].splitlines():
-        if not line.strip() or line.strip().startswith("#"):
-            continue
-        indent = len(line) - len(line.lstrip())
-        if indent > 0 or line.lstrip().startswith("- ") or ":" not in line:
-            continue
-        k, v = line.split(":", 1)
-        fm[k.strip()] = v.strip().strip('"').strip("'")
-    return fm, text[end + 4:]
-
-
-def collect(d, recursive=False):
-    out = []
-    if not os.path.isdir(d):
-        return out
-    if recursive:
-        for root, _, names in os.walk(d):
-            for n in sorted(names):
-                if n.endswith(".md"):
-                    out.append(os.path.join(root, n))
-    else:
-        for n in sorted(os.listdir(d)):
-            if n.endswith(".md") and os.path.isfile(os.path.join(d, n)):
-                out.append(os.path.join(d, n))
-    return out
-
-
-def is_daily(name):
-    return bool(re.match(r"\d{4}-\d{2}-\d{2}\.md$", name))
-
-
-def index_rows(l2):
-    """读索引行，用于 --list 与结果补充状态。"""
-    out = []
-    p = os.path.join(l2, "MEMORY.md")
-    if not os.path.exists(p):
-        return out
-    for line in read(p).splitlines():
-        if line.lstrip().startswith(">"):
-            continue
-        m = re.match(r"- \[(.+?)\]\((.+?\.md)\)(.*)$", line)
-        if m:
-            out.append((m.group(1), m.group(2), m.group(3).strip()))
-    return out
-
-
-def snippet(body, terms, width=88):
-    """摘录首选"全部关键词命中"的行，退化为任一命中行，再退化为首个正文行。"""
-    lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
-    for want_all in (True, False):
-        for ln in lines:
-            low = ln.lower()
-            hit = all(t.lower() in low for t in terms) if want_all else any(t.lower() in low for t in terms)
-            if hit:
-                return (ln[:width] + "…") if len(ln) > width else ln
-    for ln in lines:
-        if not ln.startswith(("#", ">", "|", "---", "```")):
-            return (ln[:width] + "…") if len(ln) > width else ln
-    return ""
-
-
-def score_file(path, terms):
-    base = os.path.basename(path)
-    text = read(path)
-    fm, body = parse_fm(text)
-    name = (fm.get("name") or base[:-3])
-    desc = fm.get("description") or ""
-    low_body = body.lower()
-    total = 0.0
-    hits = 0
-    for t in terms:
-        tl = t.lower()
-        total += name.lower().count(tl) * 5
-        total += desc.lower().count(tl) * 3
-        n = low_body.count(tl)
-        if n:
-            hits += n
-            total += n
-    if total <= 0:
-        return None
-    # 按正文篇幅归一：长条目不该仅因篇幅占优，但也不能完全抹平命中次数
-    norm = 1 + math.log10(1 + len(body) / 500.0)
-    return {"path": path, "base": base, "score": total / norm, "hits": hits,
-            "status": fm.get("status", "-"), "desc": desc, "type": fm.get("type", "-"),
-            "scope": fm.get("scope", "-"), "snippet": snippet(body, terms)}
+def rank(terms, fields, body):
+    parts = [(k, v.casefold(), w) for k, v, w in fields]
+    parts.append(("正文", body.casefold(), 2))
+    score, why, hits, offset = 0, set(), 0, None
+    for term in terms:
+        grams = {s[i:i+n] for s in re.findall(r"[\u3400-\u9fff]{3,}", term)
+                 for n in (2, 3) for i in range(len(s)-n+1)}
+        best = 0
+        for key, text, weight in parts:
+            found = [term] if term in text else [g for g in grams if g in text]
+            if not found:
+                continue
+            ratio = 1 if found == [term] else 0.75 * len(found) / len(grams)
+            best = max(best, weight * ratio)
+            why.add(key)
+            if key == "正文":
+                hits += text.count(term)
+                pos = min(text.index(g) for g in found)
+                offset = pos if offset is None else min(pos, offset)
+        score += best
+    start = max(0, (offset or 0) - 30)
+    return round(score, 3), sorted(why), hits, " ".join(body[start:start+100].split())
 
 
 def main():
-    flags = set(a for a in sys.argv[1:] if a.startswith("--"))
-    # 清理被 --paths/--base 吞掉的取值
-    cleaned = []
-    skip = False
-    for a in sys.argv[1:]:
-        if skip:
-            skip = False
-            continue
-        if a in ("--paths", "--base", "--limit"):
-            skip = True
-            continue
-        if a.startswith("--"):
-            continue
-        cleaned.append(a)
-    terms = cleaned
-
-    P = load_paths()
-    l2 = P["l2"]
-    if not os.path.isdir(l2):
-        print(f"错误：L2 目录不存在：{l2}（用 --base 或 MEMORY_BASE 覆盖锚点）")
-        return 2
-
-    if "--list" in flags:
-        rows = index_rows(l2)
-        print(f"# L2 索引：{len(rows)} 条（{l2}）\n")
-        for title, f, tail in rows:
-            print(f"- {title}  [{f}]  {tail}")
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("terms", nargs="*")
+    ap.add_argument("--paths")
+    ap.add_argument("--base")
+    ap.add_argument("--scope")
+    ap.add_argument("--limit", type=positive, default=8)
+    ap.add_argument("--budget", type=positive, help="结果估算 token 上限")
+    group = ap.add_mutually_exclusive_group()
+    group.add_argument("--all", action="store_true")
+    group.add_argument("--status", choices=LABELS)
+    group.add_argument("--history", action="store_true")
+    for flag in ("json", "explain", "list", "rules"):
+        ap.add_argument("--" + flag, action="store_true")
+    args = ap.parse_args()
+    root = Path(load_config(locate(args.paths), args.base)["l2"])
+    rows = parse_index_lines(index_file(root).read_text(encoding="utf-8-sig"))
+    if args.list:
+        rows = [(redact(t), n, redact(tail)) for t, n, tail in rows]
+        if args.json:
+            print(json.dumps(rows, ensure_ascii=False))
+        else:
+            for title, name, tail in rows:
+                print(f"- {title} [{name}] {tail}")
         return 0 if rows else 1
-
-    if not terms:
-        print(__doc__)
-        return 2
-
-    limit = 8
-    if "--limit" in sys.argv:
-        try:
-            limit = int(sys.argv[sys.argv.index("--limit") + 1])
-        except (ValueError, IndexError):
-            pass
-
-    files = [p for p in collect(l2)
-             if os.path.basename(p) not in ("MEMORY.md", "SCHEMA.md") and not is_daily(os.path.basename(p))]
-    archives = []
-    if "--all" in flags:
-        archives = collect(os.path.join(l2, "archive"))
-        files += archives
-
-    scored = []
-    for p in files:
-        r = score_file(p, terms)
-        if r:
-            scored.append(r)
-    scored.sort(key=lambda x: -x["score"])
-    top = scored[:limit]
-
-    if "--json" in flags:
-        print(json.dumps({"terms": terms, "total": len(scored),
-                          "results": [{k: v for k, v in r.items() if k != "path"} for r in top]},
-                         ensure_ascii=False, indent=2))
-        return 0 if top else 1
-
-    scope_note = f"L2 {len(files)} 个" + (f"（含归档 {len(archives)} 个）" if archives else "（未含归档，--all 可含）")
-    print(f"{len(scored)} 条命中 · 扫描 {scope_note} · 关键词 {', '.join(terms)}\n")
-    if not top:
-        print("无命中。换个词试，或 --all 搜归档，或用 --list 看索引全貌。")
-        return 1
-    for i, r in enumerate(top, 1):
-        print(f"{i}. [{r['score']:.1f}] {r['base']} ｜ {r['status']} · {r['type']} · {r['scope']}")
-        if r["desc"]:
-            print(f"   {r['desc']}")
-        if r["snippet"]:
-            print(f"   > {r['snippet']}")
-        print()
-    return 0
+    terms = list(dict.fromkeys(w.casefold() for s in args.terms for w in s.split()))
+    if not terms and not args.rules:
+        ap.error("请输入关键词，或使用 --rules / --list")
+    wanted = set(LABELS) if args.all else ({"historical", "revoked"} if args.history else {args.status or "active"})
+    index = {}
+    for title, name, tail in rows:
+        if name in index:
+            raise ValueError("重复索引 " + name)
+        index[name] = (title, tail)
+    files = list(entries(root))
+    if args.all or args.history:
+        archive = root/"archive"
+        if archive.resolve().parent != root.resolve() or archive.is_symlink():
+            raise ValueError("归档目录越界")
+        files.extend(entries(archive))
+    allowed = {LABELS[status] for status in wanted}
+    scored, linked = [], set()
+    skipped = sorted(index.keys() - {p.name for p in files if p.parent == root})
+    for path in files:
+        archived = path.parent != root
+        name = path.relative_to(root).as_posix()
+        title, tail = index.get(name, ("", ""))
+        if not archived and not marker(tail)[0]:
+            skipped.append(name)
+            continue
+        if not archived and marker(tail)[0] not in allowed:
+            continue
+        fm, body = parse_fm(redact(path.read_text(encoding="utf-8-sig")))
+        status = fm.get("status")
+        if (not archived and not aligned(fm, tail)) or (archived and status not in ("historical", "revoked")):
+            skipped.append(name)
+            continue
+        if status not in wanted:
+            continue
+        scope = fm.get("scope", "")
+        rule = args.rules and fm.get("type") == "rule" and scope in ("project", "global", "process:collab")
+        if not rule and args.scope and not (scope == args.scope or scope.startswith(args.scope + ".")):
+            continue
+        desc = fm.get("description", "")
+        fields = [("名称", " ".join((path.stem, fm.get("name", ""), title)), 6),
+                  ("别名", fm.get("aliases", ""), 6), ("标签", fm.get("tags", ""), 4),
+                  ("摘要", desc + " " + re.split("[｜|]", redact(tail))[0], 5), ("范围", scope, 3)]
+        score, why, hits, snippet = rank(terms, fields, body)
+        if rule:
+            why.append("项目规则")
+        if score or rule:
+            linked.update(values(fm, "related"))
+        row = dict(base=name, status=status, type=fm.get("type"), scope=scope, score=score,
+                   hits=hits, desc=desc, snippet=snippet, verified_at=fm.get("verified_at"),
+                   updated=fm.get("updated"), source=fm.get("source"))
+        if args.explain:
+            row["why"] = why
+        scored.append((rule, fm.get("id", path.stem), row))
+    found = []
+    for rule, uid, row in scored:
+        if uid in linked and not row["score"]:
+            row["score"] = 0.01
+            if args.explain:
+                row["why"].append("关联条目")
+        if rule or row["score"]:
+            found.append((rule, row))
+    found.sort(key=lambda item: (not item[0], -item[1]["score"], item[1]["base"]))
+    top, used, omitted_rules = [], 0, []
+    for rule, row in found:
+        cost = math.ceil(len(json.dumps(row, ensure_ascii=False).encode()) / 3)
+        if len(top) >= args.limit or (args.budget and used + cost > args.budget):
+            if rule:
+                omitted_rules.append(row["base"])
+            continue
+        top.append(row)
+        used += cost
+    if args.json:
+        print(json.dumps(dict(terms=terms, total=len(found), results=top, estimated_tokens=used,
+                              omitted_rules=omitted_rules, invalid=skipped), ensure_ascii=False))
+    else:
+        if skipped:
+            print("已隔离索引异常，请运行 check:", *skipped, file=sys.stderr)
+        if omitted_rules:
+            print("未加载规则:", *omitted_rules, file=sys.stderr)
+        print(f"{len(found)} 条命中，展示 {len(top)} 条")
+        for row in top:
+            print(row["base"], row["status"], row["desc"], *row.get("why", []))
+            print(" >", row["snippet"])
+    return 0 if top else 1
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(cli(main))

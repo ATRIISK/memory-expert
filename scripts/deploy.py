@@ -15,11 +15,12 @@ deploy.py — 把本 skill 同步到各 harness 的安装目录（默认只检�
     （例如旧副本没有 memfind.py，那边的检索能力就是缺的）。
     注意：这只影响"工具代码"，不影响记忆数据。记忆数据只要都指向同一个 L2 就天然一致。
 
-同步范围: SKILL.md + references/*.md + scripts/{init_memory,memcheck,memfind,selftest}.py
+同步范围: SKILL.md + references/*.md + scripts/*.py + README.md + LICENSE
 不动的:  目标目录里的 MEMORY-REPORT.md、__pycache__ 等本地产物
 
 退出码: --check 模式下全部一致返回 0，有落后返回 1。
 """
+import argparse
 import hashlib
 import json
 import os
@@ -40,12 +41,12 @@ DEFAULT_TARGETS = [
     os.path.join(HOME, ".agents", "skills", "memory-expert"),
     os.path.join(HOME, ".codex", "skills", "memory-expert"),
 ]
-SCRIPTS = ["init_memory.py", "memcheck.py", "memfind.py", "selftest.py", "deploy.py"]
+SCRIPTS = ["memory.py", "memcore.py", "init_memory.py", "memcheck.py", "memfind.py", "selftest.py", "deploy.py"]
 
 
 def sha(path):
     with open(path, "rb") as f:
-        return hashlib.sha256(f.read()).hexdigest()[:8]
+        return hashlib.sha256(f.read()).hexdigest()
 
 
 def syncable():
@@ -74,18 +75,15 @@ def rel_label(p):
 
 
 def main():
-    args = sys.argv[1:]
-    apply_mode = "--apply" in args
-    as_json = "--json" in args
-
-    targets = []
-    i = 0
-    while i < len(args):
-        if args[i] == "--target" and i + 1 < len(args):
-            targets.append(os.path.abspath(os.path.expanduser(args[i + 1])))
-            i += 2
-            continue
-        i += 1
+    parser = argparse.ArgumentParser(description="检查或分发技能代码，默认只检查")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--check", action="store_true")
+    action.add_argument("--apply", action="store_true")
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--target", action="append", default=[], help="追加目标目录")
+    args = parser.parse_args()
+    apply_mode, as_json = args.apply, args.json
+    targets = [os.path.abspath(os.path.expanduser(d)) for d in args.target]
     for t in DEFAULT_TARGETS:
         if os.path.isdir(t) and t not in targets:
             targets.append(t)
@@ -95,6 +93,8 @@ def main():
         return 1
 
     files = syncable()
+    if any(f"scripts/{n}" not in files for n in SCRIPTS):
+        parser.error("源脚本不完整，请先恢复技能包")
     report = []
     for t in targets:
         missing, stale, same = [], [], []
@@ -107,7 +107,6 @@ def main():
                 stale.append(rel)
             else:
                 same.append(rel)
-        # 目标多出 memfind/handoff 之类说明它已经是新版
         report.append({"target": t, "label": rel_label(t), "missing": missing,
                        "stale": stale, "same": len(same), "ok": not missing and not stale})
 
@@ -128,12 +127,13 @@ def main():
         print(f"\n{len(report) - len(lag)}/{len(report)} 处一致"
               + (f"，{len(lag)} 处落后" if lag else ""))
         if lag and not apply_mode:
-            print("加 --apply 同步（只覆盖 SKILL.md / references / scripts，不碰目标里的报告与缓存）")
+            print("加 --apply 同步（仅更新技能包文件，不碰目标里的报告与缓存）")
 
     if not apply_mode:
         return 0 if all(r["ok"] for r in report) else 1
 
-    print("\n开始同步：")
+    if not as_json:
+        print("\n开始同步：")
     written = 0
     for r in report:
         if r["ok"]:
@@ -144,8 +144,10 @@ def main():
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             shutil.copy2(src, dst)
             written += 1
-            print(f"  {r['label']} ← {rel}")
-    print(f"\n写入 {written} 个文件。重跑 --check 复核。")
+            if not as_json:
+                print(f"  {r['label']} ← {rel}")
+    if not as_json:
+        print(f"\n写入 {written} 个文件。重跑 --check 复核。")
     return 0
 
 

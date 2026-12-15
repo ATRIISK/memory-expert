@@ -1,41 +1,32 @@
-# 换工具 / 换机器接手（handoff）
+# 项目接手、升级和恢复
 
-> 主文件只留指针，细节在此。前提认知：记忆不靠工具间通信传播，靠"同一份文本 + 一次验收"。
+## 接手只读
 
-## 接手四步
+1. 从目标项目运行技能的 `scripts/memory.py detect`。显式 `--paths 文件` 优先。项目 kit 的脚本默认绑定同目录配置。技能脚本向上查找 `.memory/memory-kit`、`memory-kit`、`.claude/memory-kit`，遇到 Git 根或 .memory 边界停止。多个候选必须明确选择。没有配置时按已知项目指针手工读取，别切到其他项目。
+2. 查看 `check --strict --check-only` 输出中的实际路径。配置锚点依次取 `--base`、`MEMORY_BASE`、配置 base、配置文件目录。路径失效先检查锚点，跨盘绝对路径需单独核实。`--paths` 选择的配置所在目录也决定报告、锁和基线位置。
+3. 先读项目索引，再按任务选条目。检索时 `--rules` 优先保留项目规则，`--budget` 以结果的 UTF-8 字节数除以 3 粗估 token，不含外层包装。结果不全时先补读被省略的规则。
 
-1. **给新工具一个指针** —— 把 `memory-kit/HARNESS-POINTERS.md` 里那段贴进它的项目规则文件，或开工时口头交代一次。原工具卸载、换机器都不影响：入口不承载信息，所以入口可再生。
-2. **先验收再开工** —— `python memory-kit/memcheck.py --strict`，WARN 未清零先查清；再读报告「路径解析」段，确认 L1/L2/L3 指向的是你以为的那几个目录。
-3. **信基线，不信印象** —— 报告「资产完整性」报「条目丢失」时先 `git log` / `git diff` 找回，**不要凭记忆重写**（重写会丢 `source` 与状态机历史）。
-4. **路径出问题不改 json** —— 用 `--base <memory-kit 目录>` 或 `MEMORY_BASE` 覆盖锚点；新项目一律 `--rel`。
+## 校验与恢复
 
-## 分发到其他 harness（skill 本体不会自动更新）
+- `check --check-only` 只输出，不写报告和基线。`--quiet` 单独用会在通过后维护基线。`--no-manifest` 禁写基线，仍可生成报告。`--strict` 将全部告警视为失败。退出码 0 通过，1 校验未过，2 路径、参数或执行异常。
+- `memory_manifest.json` 记录相对标签、字数和摘要，不含正文。建议和 `memory_paths.json` 一起版本管理。首次生成前先确认目录完整。基线缺失时检查器无法推断之前有哪些文件。
+- 发现消失、明显截断或损坏时保留原基线。先查 Git 差异和历史，再找可信备份、归档与原始出处。若人为改名或删除，逐项核准全部资产变化后才能显式 `check --accept-changes --strict`。这个参数一次认可全部消失和缩水，不绕过其他错误。基线损坏须恢复原文件。
+- `.memory.lock` 残留时先确认无写入进程，再核对条目、索引和基线，人工处理残留锁。冲突或中断后不要凭印象重建。
 
-各 harness 的 skill 目录彼此独立，改完源仓库不会自动扩散到别处。分发用 `scripts/deploy.py`：
+## 升级项目
+
+先备份或确认版本库可恢复。`upgrade --l2 .memory --dry-run` 预览，核对后去掉试算参数。更新已登记摘要匹配的脚本或上一发布版 e8b763a 的原版脚本，补齐缺少的工具，不覆盖定制脚本或重写既有索引。升级变更会在锁内严格验收，失败尝试恢复本次写入前的文件，已创建的空目录可能保留。遇到定制版本，先在项目副本比较和合并，不能用重新初始化代替。旧手工索引见 [格式约定](schema.md)。
+
+## 发布技能
+
+从技能源码仓库运行。先检查各工具安装目录的本地差异，保留用户定制。分发只更新技能包，业务项目的 kit 另行按需升级。
 
 ```bash
-python scripts/deploy.py            # 只检查：列出每处的落后文件（dry-run，默认）
-python scripts/deploy.py --apply    # 实际写入落后的文件
-python scripts/deploy.py --target ~/.trae/skills/memory-expert   # 追加非默认位置
+python -B scripts/selftest.py
+python -B -m unittest discover -s tests
+python -B scripts/deploy.py
+python -B scripts/deploy.py --apply
+python -B scripts/deploy.py --check
 ```
 
-默认扫描 `~/.workbuddy`、`~/.claude`、`~/.qoder-cn`、`~/.qoder`、`~/.trae`、`~/.cursor`、`~/.agents`、`~/.codex`
-下的 `skills/memory-expert`，不存在的跳过。只同步 `SKILL.md` + `references/*.md` + `scripts/*.py`，
-不碰目标目录里的报告与缓存。
-
-**为什么不直接做符号链接**：`mklink /J` 能让一次更新全生效，但 `rm -rf` 在部分工具下会穿透
-junction 递归删掉源目录内容，风险不对称。复制虽要手动跑，但出错最多是版本旧，不会丢文件。
-
-## 路径排查
-
-- `--base` / `MEMORY_BASE` 传的是 **memory-kit 目录本身**，不是项目根。弄反会直接报「L2 目录不存在」，不会静默走偏。
-- Windows 跨盘符无法相对化，`--rel` 会保留绝对路径并打印提示。
-- 报告「路径解析」段列出解析后的三层绝对路径，是排查第一现场。
-
-## 自测（改脚本后必跑）
-
-`python scripts/selftest.py` —— 11 条用例在临时目录跑完整链路（初始化 → 基线 → 删条目 → 截断 → strict → 搬移 → 检索 → 落盘落后），全绿再发布。`-v` 看原始输出。
-
-## 边界
-
-它保证「一份可被校验的单一真相」，不保证工具间自动同步。真正的兜底是 L2 入 git + 每轮跑校验。
+默认只检查已存在的安装目录。`--target` 追加目录，不限制默认目标。安装目录不带仓库测试集，可运行自带 selftest。

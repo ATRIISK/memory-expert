@@ -1,225 +1,50 @@
 # Memory Expert
 
-**File-based long-term memory for AI coding agents — consistency enforced by a script, not by willpower.**
+Portable project memory for AI coding agents. Markdown, Python 3.8+ and the standard library. No server, database or model API required.
 
-> 给 AI 编码助手（Claude Code / Codex / WorkBuddy 等）的**文件式长期记忆体系**，把"记忆不漂移"从靠自觉变成靠校验：`memcheck` 跑到 `ERROR=0` 才算一轮写入完成。
+给 Claude Code、Codex、WorkBuddy 等工具共用的项目记忆技能。用 Markdown 保存可核实的结论，用脚本处理检索、索引和资产校验。默认离线运行。
 
-![layer model](https://img.shields.io/badge/layers-L1%20%2F%20L2%20%2F%20L3-blue) ![python](https://img.shields.io/badge/python-3.8%2B%20stdlib-green) ![license](https://img.shields.io/badge/license-MIT-black)
+## 选一种用法
 
----
-
-## The problem / 解决什么问题
-
-An agent's memory decays in predictable ways: the same number gets recorded with three different values, a decision gets overruled but the old note stays "current", the index lists files that no longer exist, a token ends up in a plaintext markdown file. Prompt-level instructions don't stop this, because the failure is not in the model's reasoning — it's in the **files**.
-
-Memory Expert attacks it with three things:
-
-1. **A fixed layer contract** — every fact has exactly one home.
-2. **A strict entry schema** — frontmatter fields, status enum, append-only ledgers.
-3. **A validator you cannot argue with** — `memcheck.py`, 11 check families, `ERROR=0` as the gate.
-
-AI 记忆的腐化方式是固定的：同一个数字被记成三个值、结论被推翻但旧条目还是"有效"、索引指向已删除的文件、口令明文躺在 markdown 里。这些问题不是提示词能解决的，因为腐化发生在**文件层**。
-
----
-
-## Three layers / 三层模型
-
-| Layer | Role | Holds |
+| 场景 | 日常维护 | 需要时再读 |
 |---|---|---|
-| **L1** — source of truth | The only truth | Specs, design docs, delivered artifacts, organized by business domain |
-| **L2** — memory body | **The single place memory lives** | `MEMORY.md` index + entry files + `archive/` |
-| **L3** — derived pointers | **Index pointers only** | One line per tool: "this project's memory lives at `<L2>/MEMORY.md`" + local log |
+| 简单项目，单人或单工具 | 一个索引，每个主题一份条目。少量记忆直接按索引阅读 | [最小条目与更新示例](references/schema.md) |
+| 复杂项目，跨工具、多人或长期变更 | 同一个共享索引。按需连接权威文档、指针、台账与归档 | [协作与归档](references/playbook.md) |
+| 已有项目、迁移或异常 | 先只读检测、比对，保留手工内容与定制脚本 | [接手与恢复](references/handoff.md) |
 
-**Hard rule**: entry bodies, ledgers and archives exist **only in L2**, no matter which tool produced them. Each tool's native memory file keeps a *pointer*, never a copy — including summaries. Two copies means two truths, and two truths mean drift.
+## 快速使用
 
-**Three invariants**
-
-1. Write-back is one-directional — validation reports fix L1/L2; L3 never flows back.
-2. Put it on the right layer — facts → L1, memory body → L2 (only there), pointers → L3.
-3. Secrets, tokens and test credentials never enter any memory file.
-
----
-
-## Quick start / 快速开始
+将技能目录安装到工具的 skills/memory-expert，或直接运行仓库脚本。AI 的入口为 [SKILL.md](SKILL.md)。在目标项目根目录执行，`<skill>` 替换为技能所在路径。
 
 ```bash
-git clone https://github.com/ATRIISK/memory-expert.git
-cd memory-expert
+python -B <skill>/scripts/memory.py init --l2 .memory
+python -B .memory/memory-kit/memory.py detect
+python -B .memory/memory-kit/memory.py check --quiet
 ```
 
-**Minimal tier** — single tool, fewer than ~10 entries, one person:
+简单项目初始只有 `.memory/MEMORY.md` 和自带工具的 `memory-kit/`。不会创建示例业务记忆。按 [条目示例](references/schema.md) 写入首条记忆后即可检索。已有项目仅需读取时跳过 init。
 
 ```bash
-python scripts/init_memory.py --l2 <project>/.memory --name myproject
-python <project>/.memory/memory-kit/memcheck.py --quiet   # expect: ERROR=0
+python -B .memory/memory-kit/memory.py recall --list
+python -B .memory/memory-kit/memory.py recall 商品导入 --scope shop --rules --explain
+python -B .memory/memory-kit/memory.py recall 商品导入 --budget 1500 --json
+python -B .memory/memory-kit/memory.py check --strict --check-only
 ```
 
-**Standard tier** — multi-session project where conventions drift:
+## 命令速查
 
-```bash
-python scripts/init_memory.py \
-  --l1 <project>/docs \
-  --l2 <project>/.memory \
-  --l3 ~/.claude/memory \
-  --l3 ~/.codex/memory \
-  --name myproject
-python <project>/.memory/memory-kit/memcheck.py          # writes MEMORY-REPORT.md
-```
+| 子命令 | 用途 |
+|---|---|
+| detect | 确认当前项目。外部配置用 `--paths` |
+| recall | 按名称、别名、摘要、标签、范围和正文匹配，支持中文二元、三元片段和一层关联 |
+| save | 比对原文摘要，受控写入单个主题并同步索引 |
+| index | 默认预览，`--check` 检查差异，`--apply` 仅重建标记内的内容 |
+| check | 检查字段、索引、时效、重复、指针、敏感值线索和资产异常 |
+| archive / restore | 列出、预览或移动历史条目，默认不改动文件 |
+| init / upgrade / deploy | 由技能安装目录执行，分别用于初始化、升级项目工具和分发技能 |
 
-`init_memory.py` installs a copy of the validator plus `memory_paths.json` into `<L2>/memory-kit/`. **Run the validator from there, not from this repo** — that copy reads the config sitting next to it, so every project member and every tool validates against the same paths. Commit `memory-kit/` to the project repo.
+`recall --list` 展示原索引的所有状态。默认关键词检索只返回索引状态与日期一致的有效条目。`--status candidate` 查询待复核项，`--history` 追溯历史和撤销项，`--all` 扩展到全部已知状态与归档。检索在本地按需扫描，不创建第二份正文或持久化检索库。敏感值检测只提供线索，切勿写入口令、令牌或私密测试数据。
 
-**Upgrade later** — lightweight → standard, without touching existing entries:
+旧命令 `init_memory.py`、`memfind.py`、`memcheck.py` 仍可使用。每个子命令支持 `--help`。回归测试、升级边界与分发步骤见 [接手指南](references/handoff.md)。
 
-```bash
-python scripts/init_memory.py --l2 <project>/.memory --l1 <project>/docs --upgrade
-```
-
-Requirements: Python 3.8+, standard library only. No dependencies, no network, no LLM calls.
-
----
-
-## The round-trip loop / 每轮落盘四步
-
-When a new conclusion appears, write it **in the same round** — not "before delivery":
-
-1. **Write L1** (skip on minimal tier; cite path or commit in the entry).
-2. **Update L2** — sync frontmatter `status` / `updated` / `revisit_when`; append new conclusions to ledgers **one line per fact, never edit in place**.
-3. **Update the index row** — summary and date.
-4. **Run `memcheck`** — `ERROR=0` is the only definition of "written".
-
----
-
-## What memcheck catches / 检查项
-
-| # | Check | Level |
-|---|---|---|
-| 1 | Entry over 8 KB without archiving | WARN |
-| 2 | Index alignment — orphan entries, dead links, missing status or date | ERROR / WARN |
-| 3 | Missing required frontmatter fields, illegal enum values | WARN / ERROR |
-| 4 | Archived file not marked `historical`, or still referenced by the index | WARN |
-| 5 | **A key number that differs across files** (first occurrence wins per file) | WARN |
-| 5.5 | Near-duplicate topics — description similarity ≥ 80%, or byte-identical ledger lines | WARN |
-| 6 | Open TODO / blocked item without `revisit_when`, or untouched for 30 days | WARN |
-| 7 | **Plaintext secret** (password / token forms; placeholders excluded) | ERROR |
-| 8 | L3 missing its L2 pointer, or L3 exceeding 2000 chars | ERROR / WARN |
-| 9 | **Asset integrity** — an L2 entry present last run is gone, or shrank > 50% vs `memory_manifest.json` | ERROR / WARN |
-| 10 | Unreachable path — resolved L2 / L3 / L1 directory does not exist | ERROR |
-| 11 | **Write-back lag** — an L1 doc is newer than the newest entry's `updated` (default 3 days) | WARN |
-
-Number drift (check 5) is configurable: register your project's own numeric patterns in `memory_paths.json` → `num_patterns`, and the validator compares every occurrence across entries. Pure stdlib, single process, single read per file — tens of thousands of entries validate in seconds.
-
-**Asset integrity (check 9)** is the one that catches *silent* loss: it keeps a baseline of every file's char count and SHA in `memory-kit/memory_manifest.json`, so an entry deleted or truncated by some other tool shows up as ERROR instead of vanishing quietly. The baseline holds no entry text — safe to commit.
-
-**Portable paths**: `memory_paths.json` accepts relative paths anchored at `memory-kit/` (`init_memory.py --rel`), so the same config survives a machine change, a different checkout directory, or a different agent harness. Override the anchor with `--base <kit dir>` or `MEMORY_BASE` when needed. Run `memcheck.py --strict` after switching tools — WARN also fails there.
-
----
-
-## Entry schema / 条目 Schema
-
-```yaml
----
-name: payment-timeout-policy
-description: 订单超时取消走 TTL+DLX，30 分钟；已按生产配置调优
-scope: project:shop/order
-type: decision            # fact | decision | progress | rule | procedure
-status: active            # candidate | active | historical | revoked
-confidence: high
-source:
-  - "docs/design.md#§4.2"
-  - "commit:f6508da"
-valid_from: 2026-01-01
-revisit_when: "MQ 集群扩到 5 节点后重新压测"
-supersedes: [payment-timeout-policy-v0]
-owner: alice              # collaboration tier only
-updated: 2026-01-01
----
-```
-
-**`status` is the load-bearing field**
-
-| Value | Meaning | Behaviour |
-|---|---|---|
-| `candidate` | New, unverified | Searchable, must be labelled "unverified" when injected; WARN after 7 days |
-| `active` | Currently valid | Default for retrieval and injection |
-| `historical` | Superseded | Searchable, not injected; must be labelled when quoted |
-| `revoked` | Wrong (misjudgement) | Never cite; kept only for traceability |
-
-**Promotion is by recurrence, not by assertion**: a fresh conclusion lands as `candidate`. It becomes `active` only when (a) a later session re-confirms it, (b) it shows up in ≥ 2 independent rounds, or (c) the user explicitly rules on it. One judgement call never enters permanent memory — it takes two.
-
-Full spec: [`references/schema.md`](references/schema.md). Collaboration write-partitioning and archiving: [`references/playbook.md`](references/playbook.md).
-
----
-
-## Use it as a skill / 作为 skill 安装
-
-The repo layout is a standard agent-skill directory (`SKILL.md` + `references/` + `scripts/`):
-
-```bash
-# Claude Code
-cp -r memory-expert ~/.claude/skills/
-
-# WorkBuddy
-cp -r memory-expert ~/.workbuddy/skills/
-
-# Codex / other agents that read a skills directory
-cp -r memory-expert ~/.agents/skills/
-```
-
-The agent then loads `SKILL.md` on demand — when you ask it to plan a memory system, design an entry schema, or run a consistency check.
-
-**Skill copies do not auto-update.** Each harness keeps its own private copy, so after editing this repo, distribute explicitly:
-
-```bash
-python scripts/deploy.py            # dry-run: which installs are stale (sha compare)
-python scripts/deploy.py --apply    # write the stale files
-```
-
-It only touches `SKILL.md`, `references/*.md` and `scripts/*.py` — never a target's report or cache. Note this affects *tooling* only: memory *data* stays consistent as long as every harness points at the same L2.
-
----
-## Retrieval / 检索
-
-Reading the whole index stops scaling once you pass a few dozen entries:
-
-```bash
-python memory-kit/memfind.py 部署 --limit 3     # ranked hits + snippet
-python memory-kit/memfind.py 超卖 --all         # include archive/
-python memory-kit/memfind.py --list             # index overview
-```
-
-Keyword-weighted (name ×5 / description ×3 / body ×1, normalised by entry length) — it narrows the candidate set, then you read the entry. No embeddings, no dependencies, no service.
-
----
-
-## Reading discipline / 召回侧纪律
-
-Memory is **an assertion about the past, not a fact about the present**:
-
-- Environment, version and path facts older than 30 days: probe them live before relying on them.
-- When memory contradicts reality, reality wins — fix the entry in that same round.
-- Label provenance in reports: "archived memory (date)" vs "verified just now".
-
----
-
-## Repository layout
-
-```
-memory-expert/
-├── SKILL.md              # agent-facing: tiers, invariants, the 4-step loop
-├── references/
-│   ├── schema.md         # entry schema, index format, status enum, check catalogue, §8 portability
-│   ├── playbook.md       # collaboration write zones, archiving, size control
-│   └── handoff.md        # switching tools / machines, path triage, self-test
-└── scripts/
-    ├── init_memory.py    # scaffold L1/L2/L3 + memory-kit/; --rel for portable config, --upgrade to add tiers
-    ├── memcheck.py       # validator source; init copies it into <L2>/memory-kit/
-    ├── memfind.py        # keyword-weighted retrieval over L2 entries
-    ├── selftest.py       # 11 cases: baseline, loss detection, move, strict, search
-    └── deploy.py         # distribute to each harness's skills dir (dry-run by default)
-```
-
----
-
-## License
-
-MIT — see [LICENSE](LICENSE).
+[MIT License](LICENSE)
