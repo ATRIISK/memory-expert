@@ -5,7 +5,9 @@ __pycache__/
 .venv/
 venv/
 
-# Runtime output (only at this repo's root; your project's memory-kit/ should be committed)
+# This repository's private handoff and disposable local state
+/.memory/
+**/memory-kit/.local/
 /MEMORY-REPORT.md
 /memory_paths.json
 

@@ -7,10 +7,10 @@ from pathlib import Path
 import subprocess
 import sys
 
-from memcore import (CONFIG, END, HERE, MODES, START, atomic, authorize, cli, digest,
+from memcore import (CONFIG, VERSION, END, HERE, MODES, START, atomic, authorize, cli, digest,
                      load_config, locked, parse_fm, render)
 
-TOOLS = ("memcore.py", "memcheck.py", "memfind.py", "memory.py")
+TOOLS = ("memsearch.py", "memcore.py", "memcheck.py", "memfind.py", "memory.py")
 # Last untracked distribution (e8b763a). Unknown legacy copies must be reviewed.
 LEGACY = {
     "memcheck.py": "2b17a0e4fa4dea99fa0da0d625a42e385a8706c839057addd44204cb08522d3e",
@@ -81,7 +81,7 @@ def main():
         cfg["primary"] = args.primary
     if cfg["mode"] == "primary-writer" and not cfg.get("primary"):
         ap.error("主写模式需指定 --primary")
-    cfg.update(base=".", l2=relative(root, kit))
+    cfg.update(version=VERSION, base=".", l2=relative(root, kit))
     for key, new in (("l1", [args.l1] if args.l1 else []), ("l3", args.l3)):
         paths = list(dict.fromkeys(Path(p).expanduser().resolve() for p in current[key] + new))
         if paths:

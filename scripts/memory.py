@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from memcore import (HERE, REQUIRED, atomic, authorize, cli, digest, entries,
+from memcore import (HERE, VERSION, SECRET_RE, REQUIRED, local_dir, atomic, authorize, cli, digest, entries,
                      index_file, is_daily_log, load_config, locate, locked, parse_fm, redact, render)
 
 
@@ -20,7 +20,8 @@ def validate(config, args, strict=False):
         flags.append("--strict")
     if args.base:
         flags += ["--base", args.base]
-    if run("memcheck", flags):
+    import memcheck
+    if memcheck.main(flags):
         raise ValueError("检查未通过，请核对条目、索引及资产基线")
 
 
@@ -34,9 +35,11 @@ def save(args, config, root, index, old):
     if not args.input:
         print(expected)
         return 0
-    if expected != args.expect:
+    if expected != (args.expect or "new"):
         raise ValueError("请先读取当前摘要，文件已变更或缺少 --expect")
     data = Path(args.input).read_bytes()
+    if SECRET_RE.search(data.decode()):
+        raise ValueError("条目中含疑似敏感值，写入前请先清理")
     fm, _ = parse_fm(data.decode())
     if any(not fm.get(k) for k in REQUIRED):
         raise ValueError("缺少关键字段")
@@ -112,7 +115,7 @@ def manage(op, args, config, cfg):
     if previous:
         doc = json.loads(previous)
         records = {k.replace("\\", "/"): v for k, v in doc.get("files", doc).items()}
-        doc = {"files": records}
+        doc["files"] = records
         records.pop(key, None)
         content = data.decode("utf-8-sig").replace("\r\n", "\n")
         records[moved] = dict(size=len(content), sha=digest(content.encode())[:16])
@@ -146,12 +149,19 @@ def manage(op, args, config, cfg):
 
 
 def main():
-    commands = {"check": "memcheck", "recall": "memfind", "init": "init_memory",
+    commands = {"init": "init_memory",
                 "upgrade": "init_memory", "deploy": "deploy"}
     head = argparse.ArgumentParser(description=__doc__)
-    head.add_argument("command", choices=[*commands, "detect", "index", "archive", "restore", "save"])
+    head.add_argument("--version", action="version", version=VERSION)
+    head.add_argument("command", choices=[*commands, "check", "recall", "session-end", "pending", "detect", "index", "archive", "restore", "save"])
     op = head.parse_args(sys.argv[1:2]).command
     rest = sys.argv[2:]
+    if op == "check":
+        import memcheck
+        return memcheck.main(rest)
+    if op == "recall":
+        import memfind
+        return memfind.main(rest)
     if op in commands:
         if not (HERE / (commands[op] + ".py")).is_file():
             raise ValueError("此命令请从 Skill 安装目录执行")
@@ -160,7 +170,11 @@ def main():
     ap.add_argument("--paths")
     ap.add_argument("--base")
     ap.add_argument("--actor")
-    if op != "detect":
+    if op == "pending":
+        group = ap.add_mutually_exclusive_group()
+        group.add_argument("--clear", action="store_true")
+        group.add_argument("--hook", action="store_true", help="仅在有提醒时输出供 SessionStart 使用的上下文")
+    elif op != "detect":
         group = ap.add_mutually_exclusive_group()
         group.add_argument("--apply", action="store_true")
         if op == "index":
@@ -175,10 +189,36 @@ def main():
     args = ap.parse_args(rest)
     config = locate(args.paths)
     cfg = load_config(config, args.base)
+    if not index_file(cfg["l2"]).is_file():
+        raise ValueError("未找到 L2 索引")
+    flag = config.parent / ".local" / "pending"
+    if op in ("session-end", "pending"):
+        if op == "pending" and not args.clear:
+            if args.hook:
+                if flag.is_file():
+                    print("Memory Expert: 上次会话结束后尚未复核。请先核对有无遗漏的可复用结论，未经授权不要写入。")
+            else:
+                print("待复核" if flag.is_file() else "无提醒")
+            return 0
+        if op == "session-end" and not args.apply:
+            print("启用收尾提醒需 --apply")
+            return 0
+        authorize(cfg, args.actor)
+        with locked(config.parent):
+            flag = local_dir(config.parent) / "pending"
+            if flag.is_symlink():
+                raise ValueError("提醒文件路径异常")
+            if op == "session-end":
+                if not flag.exists():
+                    atomic(flag, b"review\n", None)
+            elif flag.exists():
+                if flag.read_bytes() != b"review\n":
+                    raise ValueError("非工具生成的提醒文件，保留原文件")
+                flag.unlink()
+        return 0
     if op == "detect":
-        if not index_file(cfg["l2"]).is_file():
-            raise ValueError("未找到 L2 索引")
         print(json.dumps(dict(paths=str(config), l2=cfg["l2"], name=cfg["name"],
+                              version=VERSION, kit_version=cfg.get("version"), pending=flag.is_file(),
                               mode=cfg.get("mode", "single")), ensure_ascii=False))
         return 0
     if args.apply:

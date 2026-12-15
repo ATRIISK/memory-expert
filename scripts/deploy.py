@@ -36,12 +36,13 @@ DEFAULT_TARGETS = [
     os.path.join(HOME, ".claude", "skills", "memory-expert"),
     os.path.join(HOME, ".qoder-cn", "skills", "memory-expert"),
     os.path.join(HOME, ".qoder", "skills", "memory-expert"),
+    os.path.join(HOME, ".trae-cn", "skills", "memory-expert"),
     os.path.join(HOME, ".trae", "skills", "memory-expert"),
     os.path.join(HOME, ".cursor", "skills", "memory-expert"),
     os.path.join(HOME, ".agents", "skills", "memory-expert"),
     os.path.join(HOME, ".codex", "skills", "memory-expert"),
 ]
-SCRIPTS = ["memory.py", "memcore.py", "init_memory.py", "memcheck.py", "memfind.py", "selftest.py", "deploy.py"]
+SCRIPTS = ["memsearch.py", "memory.py", "memcore.py", "init_memory.py", "memcheck.py", "memfind.py", "selftest.py", "deploy.py"]
 
 
 def sha(path):
@@ -52,7 +53,7 @@ def sha(path):
 def syncable():
     """需要分发的文件相对路径列表。"""
     out = ["SKILL.md"]
-    for n in ("README.md", "LICENSE"):
+    for n in ("README.md", "LICENSE", "CHANGELOG.md", "examples/demo.py"):
         if os.path.exists(os.path.join(SKILL_DIR, n)):
             out.append(n)
     ref = os.path.join(SKILL_DIR, "references")

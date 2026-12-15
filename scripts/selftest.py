@@ -118,16 +118,22 @@ def main():
             fcode, fout = run([find, "落盘", "--limit", "3"], proj)
             check("附加. memfind 命中索引条目", fcode == 0 and ".md" in fout, fout)
 
-        # 10. L1 落后检测（把 L1 文档 mtime 推到未来，模拟"文档写完忘了落记忆"）
+        # 10. A fresh checkout must not look like new design work.
         doc = os.path.join(proj, "docs", "spec.md")
-        open(doc, "w", encoding="utf-8").write("# 规格\n\n内容。\n")
+        with open(doc, "w", encoding="utf-8") as f:
+            f.write("# 规格\n")
+        check_cmd = [os.path.join(kit, "memcheck.py")]
+        _, out = run(check_cmd + ["--check-only"], proj)
+        check("10. L1 新内容触发复核提示", "落盘落后" in out, out)
+        with open(doc, "a", encoding="utf-8") as f:
+            f.write("内容\n")
+        with open(target, "a", encoding="utf-8") as f:
+            f.write("\n记录文档更新\n")
+        run(check_cmd + ["--quiet"], proj)
         future = time.time() + 6 * 86400
         os.utime(doc, (future, future))
-        code, out = run([os.path.join(kit, "memcheck.py"), "--quiet"], proj)
-        check("10. L1 比记忆新会告警（落盘落后）", "WARN=0" not in out, out)
-        os.remove(doc)
-        run([os.path.join(kit, "memcheck.py"), "--quiet"], proj)
-
+        code, out = run(check_cmd + ["--strict", "--check-only"], proj)
+        check("11. 仅时间变化不触发落后", code == 0 and "落盘落后" not in out, out)
     finally:
         shutil.rmtree(root, ignore_errors=True)
 

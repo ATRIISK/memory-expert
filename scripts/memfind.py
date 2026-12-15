@@ -5,7 +5,8 @@ import math
 from pathlib import Path
 import re
 import sys
-from memcore import (LABELS, aligned, cli, entries, index_file, load_config, locate, marker, parse_fm, redact,
+from memsearch import candidates, expand
+from memcore import (LABELS, digest, aligned, cli, entries, index_file, load_config, locate, marker, parse_fm, redact,
                      parse_index_lines, values)
 
 
@@ -16,7 +17,7 @@ def positive(s):
     return n
 
 
-def rank(terms, fields, body):
+def rank(terms, fields, body, synonyms=None):
     parts = [(k, v.casefold(), w) for k, v, w in fields]
     parts.append(("正文", body.casefold(), 2))
     score, why, hits, offset = 0, set(), 0, None
@@ -35,12 +36,19 @@ def rank(terms, fields, body):
                 hits += text.count(term)
                 pos = min(text.index(g) for g in found)
                 offset = pos if offset is None else min(pos, offset)
+        for alias in (synonyms or {}).get(term, []):
+            for key, text, weight in parts:
+                if alias in text:
+                    best = max(best, weight * 0.8)
+                    why.add("同义词 " + alias)
+                    if key == "正文" and offset is None:
+                        offset = text.index(alias)
         score += best
     start = max(0, (offset or 0) - 30)
     return round(score, 3), sorted(why), hits, " ".join(body[start:start+100].split())
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("terms", nargs="*")
     ap.add_argument("--paths")
@@ -54,8 +62,11 @@ def main():
     group.add_argument("--history", action="store_true")
     for flag in ("json", "explain", "list", "rules"):
         ap.add_argument("--" + flag, action="store_true")
-    args = ap.parse_args()
-    root = Path(load_config(locate(args.paths), args.base)["l2"])
+    ap.add_argument("--cache", action="store_true", help="按需建立项目本地 FTS5 缓存")
+    args = ap.parse_args(argv)
+    config = locate(args.paths)
+    cfg = load_config(config, args.base)
+    root = Path(cfg["l2"])
     rows = parse_index_lines(index_file(root).read_text(encoding="utf-8-sig"))
     if args.list:
         rows = [(redact(t), n, redact(tail)) for t, n, tail in rows]
@@ -66,6 +77,7 @@ def main():
                 print(f"- {title} [{name}] {tail}")
         return 0 if rows else 1
     terms = list(dict.fromkeys(w.casefold() for s in args.terms for w in s.split()))
+    synonyms = expand(terms, cfg.get("synonyms", []))
     if not terms and not args.rules:
         ap.error("请输入关键词，或使用 --rules / --list")
     wanted = set(LABELS) if args.all else ({"historical", "revoked"} if args.history else {args.status or "active"})
@@ -83,6 +95,15 @@ def main():
     allowed = {LABELS[status] for status in wanted}
     scored, linked = [], set()
     skipped = sorted(index.keys() - {p.name for p in files if p.parent == root})
+    stats = {"engine": "scan", "read": 0}
+    if args.cache and terms and wanted == {"active"}:
+        paths = {p.name: p for p in files if marker(index.get(p.name, ("", ""))[1])[0] == LABELS["active"]}
+        query = terms + [alias for group in synonyms.values() for alias in group]
+        result = candidates(config.parent, paths, index, query, args.rules)
+        if result is not None:
+            names, refreshed = result
+            stats.update(engine="fts5", refreshed=refreshed)
+            files = [p for p in files if p.name not in paths or p.name in names]
     for path in files:
         archived = path.parent != root
         name = path.relative_to(root).as_posix()
@@ -92,7 +113,9 @@ def main():
             continue
         if not archived and marker(tail)[0] not in allowed:
             continue
-        fm, body = parse_fm(redact(path.read_text(encoding="utf-8-sig")))
+        stats["read"] += 1
+        raw = path.read_bytes()
+        fm, body = parse_fm(redact(raw.decode("utf-8-sig")))
         status = fm.get("status")
         if (not archived and not aligned(fm, tail)) or (archived and status not in ("historical", "revoked")):
             skipped.append(name)
@@ -107,12 +130,12 @@ def main():
         fields = [("名称", " ".join((path.stem, fm.get("name", ""), title)), 6),
                   ("别名", fm.get("aliases", ""), 6), ("标签", fm.get("tags", ""), 4),
                   ("摘要", desc + " " + re.split("[｜|]", redact(tail))[0], 5), ("范围", scope, 3)]
-        score, why, hits, snippet = rank(terms, fields, body)
+        score, why, hits, snippet = rank(terms, fields, body, synonyms)
         if rule:
             why.append("项目规则")
         if score or rule:
             linked.update(values(fm, "related"))
-        row = dict(base=name, status=status, type=fm.get("type"), scope=scope, score=score,
+        row = dict(base=name, sha256=digest(raw), status=status, type=fm.get("type"), scope=scope, score=score,
                    hits=hits, desc=desc, snippet=snippet, verified_at=fm.get("verified_at"),
                    updated=fm.get("updated"), source=fm.get("source"))
         if args.explain:
@@ -137,13 +160,15 @@ def main():
         top.append(row)
         used += cost
     if args.json:
-        print(json.dumps(dict(terms=terms, total=len(found), results=top, estimated_tokens=used,
+        print(json.dumps(dict(terms=redact(" ".join(terms)).split(), search=stats, total=len(found), results=top, estimated_tokens=used,
                               omitted_rules=omitted_rules, invalid=skipped), ensure_ascii=False))
     else:
         if skipped:
             print("已隔离索引异常，请运行 check:", *skipped, file=sys.stderr)
         if omitted_rules:
             print("未加载规则:", *omitted_rules, file=sys.stderr)
+        if args.explain:
+            print(stats)
         print(f"{len(found)} 条命中，展示 {len(top)} 条")
         for row in top:
             print(row["base"], row["status"], row["desc"], *row.get("why", []))

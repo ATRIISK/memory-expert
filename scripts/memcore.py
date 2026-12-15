@@ -9,6 +9,7 @@ import re
 import sys
 import tempfile
 
+VERSION = "0.1.0"
 REQUIRED = ("scope", "type", "status", "source", "updated")
 LABELS = dict(active="有效", candidate="候选", historical="历史", revoked="已撤销")
 START, END = ("<!-- MEMORY-AUTO:" + s + " -->" for s in ("START", "END"))
@@ -64,7 +65,27 @@ def load_config(path, base=None):
         raise ValueError("l1_lag_days 需为整数")
     if not isinstance(cfg.get("num_patterns", []), list):
         raise ValueError("num_patterns 需为列表")
+    groups = cfg.get("synonyms", [])
+    if not isinstance(groups, list) or any(
+            not isinstance(g, list) or len(g) < 2 or
+            not all(isinstance(x, str) and x.strip() for x in g) for g in groups):
+        raise ValueError("synonyms 需为同义词分组列表，每组至少两个非空字符串")
     return cfg
+
+
+def local_dir(kit):
+    folder = kit / ".local"
+    if folder.is_symlink() or folder.resolve().parent != kit.resolve():
+        raise ValueError("本地状态目录越界")
+    folder.mkdir(exist_ok=True, mode=0o700)
+    ignore = folder / ".gitignore"
+    if not ignore.exists():
+        try:
+            with ignore.open("x", encoding="ascii") as f:
+                f.write("*\n")
+        except FileExistsError:
+            pass  # another local client initialized this directory
+    return folder
 
 
 def index_file(root):
@@ -108,14 +129,18 @@ def is_daily_log(name):
 
 
 def entries(folder):
-    root = Path(folder).resolve()
-    for p in sorted(Path(folder).glob("*.md")):
-        if p.name in ("MEMORY.md", "SCHEMA.md") or is_daily_log(p.name):
-            continue
-        if p.is_symlink() or p.resolve().parent != root:
-            raise ValueError("条目越界 " + p.name)
-        if p.is_file():
-            yield p
+    # Only direct regular children. DirEntry avoids resolving the whole
+    # ancestor chain once per document on Windows.
+    if not Path(folder).is_dir():
+        return
+    with os.scandir(folder) as directory:
+        for item in sorted(directory, key=lambda f: f.name):
+            if not item.name.endswith(".md") or item.name in ("MEMORY.md", "SCHEMA.md") or is_daily_log(item.name):
+                continue
+            if item.is_symlink():
+                raise ValueError("条目越界 " + item.name)
+            if item.is_file(follow_symlinks=False):
+                yield Path(item.path)
 
 
 def parse_index_lines(text):
@@ -134,9 +159,18 @@ def aligned(fm, tail):
                 date in (updated, updated[5:]) and valid_date(updated))
 
 
+# Detection and output masking use the same patterns. Never print matched values.
+SECRET_RULES = (
+    ("私钥块", r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|\Z)"),
+    ("连接串", r"\b[a-z][a-z0-9+.-]*://[^\s/@:]*:[^\s/]+@[^\s/]+"),
+    ("访问密钥", r"(?<![a-z0-9])(?:sk-[a-z0-9_-]{16,}|(?:AKIA|ASIA)[A-Z0-9]{16}|gh[pousr]_[a-z0-9]{24,}|github_pat_[a-z0-9_]{20,})"),
+    ("凭据", r"""(?:\b(?:password|passwd|(?:access[_-]?)?token|api[_-]?key|authorization)["']?[ \t]*[:=]|(?:密码|口令)[ \t]*(?:是|为|[:：=])|\bBearer[ \t]+)[ \t]*(?:(?:Basic|Bearer)[ \t]+)?(?!["']?(?:[<$*{]|…))(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s"'<>，。;`]+)"""),
+)
+SECRET_RE = re.compile("|".join(f"({pattern})" for _, pattern in SECRET_RULES), re.I)
+
+
 def redact(text):
-    return re.sub(r"""(?i)\b((?:password|token)\s*[:=]\s*["']?|(?:Bearer|Authorization)\s+)[^\s"'<>]+""",
-                  r"\1***", text)
+    return SECRET_RE.sub("***", text)
 
 
 def valid_date(s):
@@ -164,6 +198,8 @@ def render(root, original, parsed=None):
         title = fm.get("name") or path.stem
         if re.search(r"[\[\]]", title):
             raise ValueError("name 不应含方括号")
+        if SECRET_RE.search(title + " " + fm.get("description", "")):
+            raise ValueError("索引字段含疑似敏感值，请先清理")
         rows.append(f"- [{title}]({path.name}) — {fm.get('description', '')} ｜ {label} · {fm['updated']}")
     nl = "\r\n" if "\r\n" in original else "\n"
     return before + nl.join([START, *rows, END]) + after
@@ -223,5 +259,5 @@ def cli(main):
     try:
         return main()
     except (ValueError, OSError) as exc:
-        print("错误：", exc, file=sys.stderr)
+        print("错误：", redact(str(exc)), file=sys.stderr)
         return 2

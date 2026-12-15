@@ -5,7 +5,7 @@ import argparse
 from contextlib import nullcontext
 from functools import lru_cache
 from pathlib import Path
-from memcore import (LABELS, START, END, REQUIRED, render, aligned, atomic, authorize, cli, entries, is_daily_log,
+from memcore import (LABELS, START, END, SECRET_RE, SECRET_RULES, REQUIRED, render, aligned, atomic, authorize, cli, entries, is_daily_log,
                      load_config, locate, locked, parse_fm, parse_index_lines, redact, resolve_path, valid_date)
 import json
 import os
@@ -63,7 +63,7 @@ def rel(p):
             return f"{label}/{Path(os.path.relpath(p, base)).as_posix()}"
     return p
 
-# ---------- 1. 规模 ----------
+# 规模
 def check_size(files):
     rows = []
     for p in files:
@@ -82,7 +82,7 @@ def check_size(files):
         rows.append((rel(p), n))
     return rows
 
-# ---------- 2. 索引对齐 ----------
+# 索引对齐
 def check_index():
     index = os.path.join(P["l2"], "MEMORY.md")
     if not os.path.exists(index):
@@ -117,7 +117,7 @@ def check_index():
             add("ERROR", "索引对齐", str(e))
     return rows
 
-# ---------- 3. 字段完备性 ----------
+# 字段完备性
 def check_schema(files):
     for p in files:
         base = os.path.basename(p)
@@ -136,7 +136,7 @@ def check_schema(files):
             add("ERROR", "字段完备", f"{base}: status='{st}' 非法（应为 candidate/active/historical/revoked）")
         ty = fm.get("type")
         if ty and ty not in TYPE_VALUES:
-            add("ERROR", "字段完备", f"{base}: type='{ty}' 非 v1 枚举（fact/decision/progress/rule/procedure）")
+            add("ERROR", "字段完备", f"{base}: type='{ty}' 不在允许范围内（fact/decision/progress/rule/procedure）")
 
 def check_archives(archives):
     index = os.path.join(P["l2"], "MEMORY.md")
@@ -149,7 +149,7 @@ def check_archives(archives):
         if f"]({base})" in idx_text:
             add("WARN", "归档规范", f"archive/{base}: 被索引引用（归档不应出现在索引里）")
 
-# ---------- 4. 关键数字一致性 ----------
+# 关键数字一致性
 def check_numbers(files):
     patterns = []
     for pat in P.get("num_patterns", DEFAULT_NUM_PATTERNS):
@@ -181,7 +181,7 @@ def check_numbers(files):
             add("WARN", "数字一致", f"{label} 存在多个取值 -> {detail}")
     return table
 
-# ---------- 5. 过期与复核缺口 ----------
+# 过期与复核缺口
 def check_staleness(files):
     today = datetime.date.today()
     for p in files:
@@ -202,13 +202,13 @@ def check_staleness(files):
             add("WARN", "过期复核", f"{base}: 复核参考日 {d}，已 {(today - d).days} 天")
         if fm.get("status") == "candidate" and d and (today - d).days > CANDIDATE_STALE_DAYS:
             add("WARN", "candidate 积压", f"{base}: status=candidate 已 {CANDIDATE_STALE_DAYS} 天未复核"
-                                         f"（复核后改 active，或撤销/归档；借鉴 agent-memory 晋升制，候选不该长期滞留）")
+                                         f"（复核后改 active，或撤销/归档）")
         if re.search(r"(挂起|待办|待确认|待拍板|待.*到位)", body) and not fm.get("revisit_when"):
             add("WARN", "过期复核", f"{base}: 含待办/挂起事项但无 revisit_when 字段（无法自动提醒复核）")
         if "revisit_when" in fm and not fm.get("revisit_when"):
             add("INFO", "过期复核", f"{base}: revisit_when 为空，等同无复核条件")
 
-# ---------- 5.5 重复主题检测（借鉴 memory-health） ----------
+# 重复主题检测
 DUP_SIM_THRESHOLD = 0.8   # description 相似度阈值（difflib ratio）
 DUP_MAX_REPORT = 20       # 相似对报告上限：模板化 description 会产生 O(n²) 噪音，只报前 N 对 + 统计
 
@@ -280,39 +280,17 @@ def check_duplicates(files):
             else:
                 seen_rows[text] = f"{fname}:{lineno}"
 
-# ---------- 6. 敏感值线索（脱敏输出） ----------
-SECRET_PATTERNS = [
-    (r"password\s*[:=]\s*[\"']?(\S{6,})", "password 赋值"),
-    (r"token\s*[:=]\s*[\"']?(\S{8,})", "token 赋值"),
-    (r"(?:Bearer|Authorization)\s+([A-Za-z0-9_\-\.]{12,})", "鉴权凭据"),
-]
-
-def mask(v):
-    return v[:2] + "*" * max(3, len(v) - 2)
-
-def placeholder_like(tok):
-    if any(c in tok for c in "<>*…"):
-        return True
-    if any("\u4e00" <= c <= "\u9fff" for c in tok):
-        return True
-    return tok.lower().startswith(("your", "xxx", "example", "***", "$", "{"))
-
+# 敏感值线索（脱敏输出）
 def check_secrets(files):
-    n = 0
-    for p in files:
-        for i, line in enumerate(read(p).splitlines(), 1):
-            for pat, why in SECRET_PATTERNS:
-                for v in re.findall(pat, line, re.I):
-                    v = v.strip("\"'")
-                    if placeholder_like(v) or v.lower() in ("password", "token"):
-                        continue
-                    if re.fullmatch(r"[A-Za-z0-9!@#$%^&*_\-\.]{8,}", v):
-                        add("ERROR", "敏感值", f"{rel(p)}:{i} {why} 明文（值 {mask(v)}，建议改占位符并指向配置文件）")
-                        n += 1
-    if n == 0:
-        add("INFO", "敏感值", "未发现明文口令/token（占位符与中文描述已排除）")
+    for path in files:
+        text = read(path)
+        for match in SECRET_RE.finditer(text):
+            line = text.count("\n", 0, match.start()) + 1
+            kind = SECRET_RULES[match.lastindex - 1][0]
+            add("ERROR", "敏感值", f"{rel(path)}:{line} 疑似{kind}，请改用占位符")
 
-# ---------- 7. L3 派生层指针（轻量档无 L3 时跳过；跨应用支持多个 L3，每工具一个） ----------
+
+# L3 派生层指针（轻量档无 L3 时跳过；跨应用支持多个 L3，每工具一个）
 def l3_label(d):
     """L3 展示标签：目录名是 memory 时带上父目录（wb/memory、codex/memory），避免多工具撞名。"""
     base = os.path.basename(os.path.normpath(d))
@@ -345,39 +323,31 @@ def check_pointer():
             add("WARN", "派生层", f"[{label}] L3 MEMORY.md = {len(t)} 字——索引指针写不出这个量，"
                                   f"疑似在往 L3 堆条目内容（记忆主体只能进 L2），请压缩为纯指针")
 
-def check_l1_lag(files):
-    """L1 文档比最新记忆条目还新 → 很可能写完文档没同步记忆。
-    纯靠自觉落盘时最常见的遗漏，除这项检查没有别的机器手段能发现。
-    注意: L1 若刚被 git checkout，mtime 会集体变新而误报——故阈值默认 3 天并只报 WARN；
-          在 memory_paths.json 里设 "l1_lag_days": 0 可关闭。"""
-    lag_days = P.get("l1_lag_days", 3)
-    if not P["l1"] or lag_days <= 0:
-        return
-    mem_dates = []
-    for p in files:
-        fm, _ = parsed(p)
-        if fm.get("status") == "active" and valid_date(fm.get("updated", "")):
-            mem_dates.append(datetime.date.fromisoformat(fm["updated"]))
-    if not mem_dates:
-        return
-    newest_mem = max(mem_dates)
-    l1_newest, l1_file = None, ""
-    for d in P["l1"]:
-        for p in collect_md(d, recursive=True):
-            if is_daily_log(os.path.basename(p)):
-                continue
-            try:
-                mt = datetime.date.fromtimestamp(os.path.getmtime(p))
-            except OSError:
-                continue
-            if l1_newest is None or mt > l1_newest:
-                l1_newest, l1_file = mt, p
-    if l1_newest and (l1_newest - newest_mem).days > lag_days:
-        add("WARN", "落盘落后",
-            f"L1 的 {os.path.basename(l1_file)}（{l1_newest}）比最新记忆条目（{newest_mem}）"
-            f"新 {(l1_newest - newest_mem).days} 天——确认是否写完文档忘了落记忆")
+def check_l1_lag(old, cur, pending):
+    """Track content changes across checks. Checkout timestamps are irrelevant."""
+    threshold = P.get("l1_lag_days", 3)
+    if threshold <= 0 or not P["l1"]:
+        return None
 
-# ---------- 9. 资产完整性（跨工具/换机器的"静默丢失"探测） ----------
+    def changed(prefix):
+        return any(k.startswith(prefix) and not is_daily_log(Path(k).name)
+                   and cur.get(k) != old.get(k) for k in old.keys() | cur.keys())
+
+    if changed("L2/"):
+        return None
+    today = datetime.date.today()
+    if changed("L1/") and not pending:
+        pending = today.isoformat()
+    if pending:
+        if not isinstance(pending, str) or not valid_date(pending):
+            raise ValueError("基线复核日期损坏，请从可信副本恢复")
+        age = (today - datetime.date.fromisoformat(pending)).days
+        level = "WARN" if age >= threshold else "INFO"
+        add(level, "落盘落后", f"L1 自 {pending} 有内容变化，未见 L2 变更，请核对是否有新结论")
+    return pending
+
+
+# 资产完整性（跨工具/换机器的"静默丢失"探测）
 def check_integrity(all_files, previous, accept):
     cur = {}
     for p in all_files:
@@ -388,7 +358,7 @@ def check_integrity(all_files, previous, accept):
         cur[key] = dict(size=len(t), sha=hashlib.sha256(t.encode()).hexdigest()[:16])
     if previous is None:
         add("INFO", "资产完整性", "尚无可信基线")
-        return cur, False
+        return cur, False, None
     try:
         data = json.loads(previous)
         files = data.get("files", data)
@@ -398,7 +368,7 @@ def check_integrity(all_files, previous, accept):
             raise ValueError("资产记录不完整")
     except (ValueError, AttributeError) as e:
         add("ERROR", "资产完整性", f"基线损坏，请恢复原文件: {e}")
-        return cur, True
+        return cur, True, None
     blocked = False
     for key in old.keys() - cur.keys():
         level = "ERROR" if key.startswith("L2/") and not is_daily_log(Path(key).name) else "WARN"
@@ -409,10 +379,11 @@ def check_integrity(all_files, previous, accept):
         if before >= MANIFEST_MIN_SIZE and now < before * SHRINK_RATIO:
             add("INFO" if accept else "WARN", "资产完整性", f"{key} 字数 {before} → {now}，疑似截断")
             blocked = True
-    return cur, blocked and not accept
+    pending = check_l1_lag(old, cur, data.get("l1_pending_since"))
+    return cur, blocked and not accept, pending
 
 
-# ---------- 报告 ----------
+# 报告
 def build_report(size_rows, links, num_table, archives=None):
     lines = ["# 记忆体系一致性报告（memcheck）", "",
              f"{datetime.datetime.now():%Y-%m-%d %H:%M} · 扫描 {len(size_rows)} 个文件 · 索引 {len(links)} 条",
@@ -437,14 +408,18 @@ def build_report(size_rows, links, num_table, archives=None):
     return "\n".join(lines) + "\n"
 
 
-def main():
+def main(argv=None):
     global P, BASES, KIT_DIR
+    read.cache_clear()
+    parsed.cache_clear()
+    for items in findings.values():
+        items.clear()
     ap = argparse.ArgumentParser(description=__doc__)
     for name in ("paths", "base", "actor", "report"):
         ap.add_argument("--" + name)
     for name in ("quiet", "strict", "no-manifest", "check-only", "accept-changes"):
         ap.add_argument("--" + name, action="store_true")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
     if args.accept_changes and (args.no_manifest or args.check_only):
         ap.error("只读检查不可接受资产变化")
     config = locate(args.paths)
@@ -497,11 +472,10 @@ def scan(args, manifest, previous, write):
     num_table = check_numbers(all_files)
     check_staleness(l2_files)
     check_duplicates(l2_files + l3_files)
-    check_l1_lag(l2_files)
     check_secrets(all_files)
     if P["l3"]:
         check_pointer()
-    cur, blocked = check_integrity(all_files, previous, args.accept_changes)
+    cur, blocked, pending = check_integrity(all_files, previous, args.accept_changes)
     failed = bool(findings["ERROR"] or (args.strict and findings["WARN"]))
     out = Path(args.report) if args.report else KIT_DIR / "MEMORY-REPORT.md"
     if not args.quiet:
@@ -517,7 +491,10 @@ def scan(args, manifest, previous, write):
                 raise ValueError("拒绝覆盖非报告文件")
             atomic(out, report.encode(), prev)
     if write and not failed and not blocked:
-        data = (json.dumps({"files": cur}, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode()
+        payload = {"files": cur}
+        if pending:
+            payload["l1_pending_since"] = pending
+        data = (json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode()
         if data != previous:
             atomic(manifest, data, previous)
     summary = " ".join(f"{k}={len(v)}" for k, v in findings.items())

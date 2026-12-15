@@ -32,7 +32,7 @@ python .memory/memory-kit/memory.py save language.md --input draft.md --expect n
 python .memory/memory-kit/memory.py check --quiet
 ```
 
-新建用 `new`，更新用第一条命令返回的 SHA-256。省略 `--apply` 只比对摘要和基本字段。写入时同步自动区，检查失败会尝试回滚。若由编辑器直接修改条目，运行 `index --diff`，核准后 `index --apply`，再校验。直接编辑不受锁保护。
+新建可省略 `--expect new`。更新使用读取原文时的 SHA-256，也可直接用 `recall --json` 的 sha256 字段，无需另取摘要。省略 `--apply` 只比对摘要和基本字段。写入时同步自动区，检查失败会尝试回滚。若由编辑器直接修改条目，运行 `index --diff`，核准后 `index --apply`，再校验。直接编辑不受锁保护。
 
 ## 复杂项目按需增加
 
