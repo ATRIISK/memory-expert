@@ -1,92 +1,152 @@
 # Memory Expert
 
-Portable project memory for AI coding agents. Markdown, Python 3.8+ and the standard library. No server, database or model API required.
+**让 Claude Code、Codex、WorkBuddy 共用一份项目记忆。**
 
-[![CI](https://github.com/ATRIISK/memory-expert/actions/workflows/ci.yml/badge.svg)](https://github.com/ATRIISK/memory-expert/actions/workflows/ci.yml) · [Changelog](CHANGELOG.md) · [中文指南](#选一种用法)
+[![CI](https://github.com/ATRIISK/memory-expert/actions/workflows/ci.yml/badge.svg)](https://github.com/ATRIISK/memory-expert/actions/workflows/ci.yml)
+![Python 3.8+](https://img.shields.io/badge/Python-3.8%2B-3776AB)
+[![MIT License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
+[跑个示例](#跑个示例) · [接入项目](#接入项目) · [使用指南](#使用指南) · [English](#english-quick-start) · [更新日志](CHANGELOG.md)
+
+昨天和 Claude Code 定好了包裹重量统一用克存储。今天换 Codex 写运费计算，它怎么知道这个约定？如果后来改了单位，它又怎么知道哪条还有效？
+
+Memory Expert 把确认过的决定写进项目里的 Markdown 文件。下一个助手先读索引，再按任务查找仍然有效的条目，沿着出处核对原始约定。
+
+- **换工具也能接着做**。多个助手读同一个 `.memory/` 目录，你也可以直接打开文件审阅。
+- **旧决定可以留档**。被替代或撤销的条目退出默认检索，需要追溯时仍能查到。
+- **写入前发现冲突**。更新时用原文摘要比对版本。如果别人已经改过，工具会拒绝覆盖。
+
+只需 Python 3.8+ 和标准库。记忆的保存、检索和校验都在本地完成，无需启动服务或调用模型 API。
+
+## 跑个示例
+
+```bash
+git clone https://github.com/ATRIISK/memory-expert.git
+cd memory-expert
+python -B examples/demo.py
+```
+
+[示例脚本](examples/demo.py) 在临时目录里保存一条包含 `parcel` 的决定，再用同义词 `package` 查找。运行结束后，临时项目会自动清理。
+
+```text
+Store parcel weights in grams.
+ERROR=0 WARN=0 INFO=1 [strict]
+```
+
+第一行是找回的原文，第二行是严格校验结果。`package` 能命中 `parcel`，是因为示例显式配置了这组同义词。
+
+## 接入项目
+
+### 1. 创建项目记忆
+
+假设你的项目和刚克隆的 `memory-expert/` 在同一父目录。**切换到你的项目根目录**，运行一次初始化命令。已有 `.memory/memory-kit/` 的项目直接从第 2 步开始。
+
+```bash
+python -B ../memory-expert/scripts/memory.py init --l2 .memory
+```
+
+初始化后，`.memory/MEMORY.md` 是索引，`.memory/memory-kit/` 存放项目自带的脚本和配置。之后的命令都在你的项目根目录执行。
+
+### 2. 让助手接手
+
+支持 Agent Skills 的工具可以将本仓库放在其技能目录下，目录名为 `memory-expert`，入口是 [SKILL.md](SKILL.md)。也可以直接给助手这段指令。
+
+> 开始前先读 .memory/MEMORY.md，按本次任务查找相关规则和有效决定。涉及代码或测试状态时，用当前仓库核实。结束时列出值得保留的新结论和出处，等我确认后再写入并校验。
+
+换一个助手时，让它在同一项目里按这段指令读取即可。Memory Expert 不会自动收集聊天记录。
+
+### 3. 保存第一条决定
+
+在项目根目录新建 UTF-8 文件 `draft.md`。下面沿用包裹示例，实际使用时请替换为项目中已确认的内容、出处和日期。
+
+```markdown
+---
+scope: project
+type: decision
+status: active
+source: design/units.md
+updated: 2026-12-15
+description: 包裹重量的存储单位
+---
+包裹重量统一以克存储。
+```
+
+```bash
+python -B .memory/memory-kit/memory.py save units.md --input draft.md --expect new --apply
+python -B .memory/memory-kit/memory.py recall 包裹重量 --json
+python -B .memory/memory-kit/memory.py check --strict --quiet
+```
+
+`save` 创建 `.memory/units.md` 并同步索引。`--expect new` 要求目标文件尚不存在。修改已有决定时，先读原文，用 `recall --json` 返回的 `sha256` 替换 `new`。去掉 `--apply` 可以先预览。
+
+## 使用指南
+
+| 你想做什么 | 从哪里开始 |
+| --- | --- |
+| 查看索引里的全部条目 | `recall --list` 包含各状态的索引行 |
+| 查当前约定，或追溯旧决定 | `recall 包裹重量 --rules --explain` 优先保留规则并解释匹配，加 `--history` 可追溯历史和撤销项 |
+| 手动编辑后同步索引 | 先用 `index --diff` 核对，再用 `index --apply` 更新自动区。见[条目格式](references/schema.md) |
+| 让多个助手分工读写 | 见[协作与归档](references/playbook.md)，按需指定谁负责写入、谁只读 |
+| 接手已有项目、配置会话提醒或恢复丢失的条目 | 先运行 `detect` 和 `check --strict --check-only`，见[接手与恢复](references/handoff.md) |
+
+表中的子命令都接在 `python -B .memory/memory-kit/memory.py` 后面。每个子命令都支持 `--help`。
+
+<details>
+<summary>项目里有多种叫法，怎么让它们互相匹配？</summary>
+
+在 `.memory/memory-kit/memory_paths.json` 顶层加入 `synonyms` 字段，保留已有配置。
+
+```json
+{
+  "synonyms": [["包裹", "parcel", "package"], ["库存预留", "存货锁定"]]
+}
+```
+
+同组词双向匹配，只扩展一层。查询词需要完整匹配组内某一项，英文忽略大小写。普通检索支持子串和中文片段匹配。
+
+</details>
+
+<details>
+<summary>条目多了，如何加快检索？</summary>
+
+默认直接扫描文件。加上 `--cache` 后，工具可以用 SQLite FTS5 筛选候选，再回读 Markdown 核对。短查询、历史查询或缓存不可用时会回退到扫描。
+
+```bash
+python -B .memory/memory-kit/memory.py recall 包裹重量 --cache --explain
+```
+
+如果外部工具改写文件却保留了大小和时间等元数据，去掉 `--cache` 直接核对。想比较两种方式，可在源码仓库运行 [检索基准](benchmarks/recall.py)。
+
+</details>
+
+**公开仓库前请检查记忆内容**。不要写入口令、令牌或私密测试数据。敏感值检查只能提供线索。请将私有条目和 `.memory/memory-kit/.local/` 下的缓存排除在公开提交之外。
 
 ## English quick start
 
-Keep decisions in a shared project folder so another agent can pick them up. Search returns current, indexed entries by default. An optional local SQLite FTS5 filter narrows candidates before the Markdown is checked. There are no embeddings or remote calls.
+Memory Expert lets coding agents share project decisions through local Markdown files. Each entry records its source and status. Search returns active, indexed entries by default. Python 3.8+ is the only requirement.
 
-From the repository root, try a complete save and recall in a temporary shipping project. The [example](examples/demo.py) defines two synonyms, retrieves the saved decision and checks the index.
+From the repository root, run the [offline demo](examples/demo.py). It saves a decision in a temporary project, retrieves it using a configured synonym, and checks the index.
 
-~~~sh
+```bash
 python -B examples/demo.py
-python -B scripts/memory.py --version
-~~~
+```
 
-In your own project, replace /path/to/skill with the installed skill directory. Save a UTF-8 Markdown file with the five required fields shown in the example. Keep drafts outside .memory.
-
-~~~sh
-python -B /path/to/skill/scripts/memory.py init --l2 .memory
-python -B .memory/memory-kit/memory.py save units.md --input draft.md --apply
-python -B .memory/memory-kit/memory.py recall grams --json
-python -B .memory/memory-kit/memory.py check --strict --quiet
-~~~
-
-For updates pass the sha256 returned by recall as --expect. The CLI rejects stale writes. Keep the Markdown and trusted baseline together when moving projects. Exclude local caches and private notes from public repositories.
-
-给 Claude Code、Codex、WorkBuddy 等工具共用的项目记忆技能。用 Markdown 保存可核实的结论，用脚本处理检索、索引和资产校验。默认离线运行。
-
-## 选一种用法
-
-| 场景 | 日常维护 | 需要时再读 |
-|---|---|---|
-| 简单项目，单人或单工具 | 一个索引，每个主题一份条目。少量记忆直接按索引阅读 | [最小条目与更新示例](references/schema.md) |
-| 复杂项目，跨工具、多人或长期变更 | 同一个共享索引。按需连接权威文档、指针、台账与归档 | [协作与归档](references/playbook.md) |
-| 已有项目、迁移或异常 | 先只读检测、比对，保留手工内容与定制脚本 | [接手与恢复](references/handoff.md) |
-
-## 快速使用
-
-将技能目录安装到工具的 skills/memory-expert，或直接运行仓库脚本。AI 的入口为 [SKILL.md](SKILL.md)。在目标项目根目录执行，`<skill>` 替换为技能所在路径。
+To use it in your own project, open the project root. The commands below assume the cloned repository is a sibling directory. Skip initialization if the project already has a memory kit.
 
 ```bash
-python -B <skill>/scripts/memory.py init --l2 .memory
+python -B ../memory-expert/scripts/memory.py init --l2 .memory
 python -B .memory/memory-kit/memory.py detect
-python -B .memory/memory-kit/memory.py check --quiet
+python -B .memory/memory-kit/memory.py recall --list
 ```
 
-简单项目初始只有 `.memory/MEMORY.md` 和自带工具的 `memory-kit/`。不会创建示例业务记忆。按 [条目示例](references/schema.md) 写入首条记忆后即可检索。已有项目仅需读取时跳过 init。
+Create a UTF-8 `draft.md` outside `.memory/` using the [example entry](#3-保存第一条决定). Replace the source, date, and decision with your own.
 
 ```bash
-python -B .memory/memory-kit/memory.py recall --list
-python -B .memory/memory-kit/memory.py recall 商品导入 --scope shop --rules --explain
-python -B .memory/memory-kit/memory.py recall 商品导入 --budget 1500 --json
-python -B .memory/memory-kit/memory.py check --strict --check-only
+python -B .memory/memory-kit/memory.py save units.md --input draft.md --expect new --apply
+python -B .memory/memory-kit/memory.py recall units --json
+python -B .memory/memory-kit/memory.py check --strict --quiet
 ```
 
-## 命令速查
-
-| 子命令 | 用途 |
-|---|---|
-| detect | 确认当前项目。外部配置用 `--paths` |
-| recall | 按名称、别名、摘要、标签、范围和正文匹配，支持中文二元、三元片段和一层关联 |
-| save | 比对原文摘要，受控写入单个主题并同步索引 |
-| index | 默认预览，`--check` 检查差异，`--apply` 仅重建标记内的内容 |
-| check | 检查字段、索引、时效、重复、指针、敏感值线索和资产异常 |
-| session-end / pending | 可选的会话收尾提醒，见 [接入方法](references/handoff.md) |
-| archive / restore | 列出、预览或移动历史条目，默认不改动文件 |
-| init / upgrade / deploy | 由技能安装目录执行，分别用于初始化、升级项目工具和分发技能 |
-
-`recall --list` 展示原索引的所有状态。默认关键词检索只返回索引状态与日期一致的有效条目。`--status candidate` 查询待复核项，`--history` 追溯历史和撤销项，`--all` 扩展到全部已知状态与归档。检索在本地按需扫描，默认不生成缓存。敏感值检测只提供线索，切勿写入口令、令牌或私密测试数据。
-
-旧命令 `init_memory.py`、`memfind.py`、`memcheck.py` 仍可使用。每个子命令支持 `--help`。回归测试、升级边界与分发步骤见 [接手指南](references/handoff.md)。
-
-## 大项目的可选检索
-
-在 memory_paths.json 顶层增加一个字段。每组词双向匹配，只扩展一层，按完整查询词匹配，英文忽略大小写。未经配置的词仍用子串和中文片段匹配，不做拼写纠正。
-
-~~~json
-{"synonyms": [["库存预留", "存货锁定"], ["rollback", "revert"]]}
-~~~
-
-~~~bash
-python -B .memory/memory-kit/memory.py recall 存货锁定 --cache --explain
-python -B benchmarks/recall.py --size 500
-~~~
-
-第二条命令从源码仓库运行。第一条命令显式允许在 kit 的 .local/ 目录生成 SQLite 文件。FTS5 预筛选二元片段摘要，候选条目仍从 Markdown 读取并校验。热查询仍会枚举文件并核对元数据。文件大小、标识、时间和索引行用于判断是否重新建索引。若外部工具保留全部元数据，去掉 --cache 直接核对，并在停止查询后删除 search-v1.sqlite3 重建。短查询、历史查询、模块不可用或缓存故障会回退到扫描。缓存可推知部分信息，不能当作加密存储，请勿提交。
-
-基准使用 500 条合成记忆、10 组指定同义词和 20 次查询，每次一个目标。报告前五名命中数、含进程启动的中位耗时、首次建库耗时和参与排序的文件数。测试检查缓存与扫描排序一致，不能据此推断开放语义检索效果或真实项目的长期漂移率。项目的 L1 提醒以可信基线中的内容变化为依据，超过配置天数且未观察到 L2 变化时发出告警。
+For updates, replace `new` with the `sha256` returned by recall to prevent stale writes. Keep private notes and local caches out of public repositories.
 
 [MIT License](LICENSE)
